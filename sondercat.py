@@ -508,10 +508,16 @@ class WinCloser:
               "$c=New-Object System.Windows.Automation.PropertyCondition("
               "$A::ControlTypeProperty,"
               "[System.Windows.Automation.ControlType]::Edit);"
-              "$d=$e.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c);"
+              "$cd=New-Object System.Windows.Automation.PropertyCondition("
+              "$A::ControlTypeProperty,"
+              "[System.Windows.Automation.ControlType]::Document);"
+              # the page itself carries its full address (the address bar
+              # often hides the path, e.g. just 'youtube.com')
+              "foreach($q in @($cd,$c)){"
+              "$d=$e.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$q);"
               "if($d){$p=$null;if($d.TryGetCurrentPattern("
               "[System.Windows.Automation.ValuePattern]::Pattern,[ref]$p)){"
-              "$p.Current.Value}}")
+              "$v=$p.Current.Value;if($v -match 'youtube'){$v;break}}}}")
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
                                 "-ExecutionPolicy", "Bypass", "-Command", ps],
@@ -543,9 +549,40 @@ class WinCloser:
         # a tab: Ctrl+W, but ONLY into that browser window
         if int(u.GetForegroundWindow() or 0) != int(hwnd):
             return False
+        if kind == "home":                         # leave for YouTube's home
+            for vk, up in ((0x11, 0), (0x4C, 0), (0x4C, 2), (0x11, 2)):
+                u.keybd_event(vk, 0, up, 0)        # Ctrl+L: address bar
+            time.sleep(0.08)
+            self.type_text("youtube.com")
+            u.keybd_event(0x0D, 0, 0, 0)            # Enter
+            u.keybd_event(0x0D, 0, 2, 0)
+            return True
         for vk, up in ((0x11, 0), (0x57, 0), (0x57, 2), (0x11, 2)):
             u.keybd_event(vk, 0, up, 0)
         return True
+
+    def type_text(self, text):
+        """Type text into the focused box (Unicode key events)."""
+        ct, wt = self.ct, self.wt
+
+        class KEYBDINPUT(ct.Structure):
+            _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD),
+                        ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                        ("dwExtraInfo", ct.c_size_t)]
+
+        class _U(ct.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("pad", ct.c_byte * 32)]
+
+        class INPUT(ct.Structure):
+            _fields_ = [("type", wt.DWORD), ("u", _U)]
+        evs = []
+        for ch in text:
+            for fl in (0x0004, 0x0004 | 0x0002):     # UNICODE, then key-up
+                i = INPUT(); i.type = 1
+                i.u.ki = KEYBDINPUT(0, ord(ch), fl, 0, 0)
+                evs.append(i)
+        arr = (INPUT * len(evs))(*evs)
+        self.u.SendInput(len(evs), arr, ct.sizeof(INPUT))
 
 
 class WinTouchpadScroll:
@@ -3667,6 +3704,7 @@ class Manager(QObject):
                      f"last scroll {now - inp.last_scroll:.1f}s ago, "
                      f"last key {now - inp.last_key:.1f}s ago, "
                      f"last click {now - inp.last_click:.1f}s ago"]
+            lines.append("shorts: " + str(getattr(self, "_shorts_dbg", "-")))
             for c in self.cats:
                 lines.append(f"cat {c.index}: state={c.state} "
                              f"shown={getattr(c, '_art_shown', None)} "
@@ -4673,6 +4711,8 @@ class Manager(QObject):
             if not hit or hit[0] in self._ac_recent or cat.dragging:
                 return
             hwnd, kind, entry = hit
+            if entry == "__shorts__":
+                kind = "home"                      # Shorts: off to YT home
             raw = cat._win_rect_raw(hwnd)
             if raw is None:
                 return
@@ -4687,6 +4727,13 @@ class Manager(QObject):
             y = t - cat._feet_offset()                     # stand on the top
             if t - cat._perch_headroom() < scr.top():      # no room: hover
                 y = scr.top() - (cat._feet_offset() - cat._perch_headroom())
+            if kind == "home":
+                # Shorts: fly to YouTube's own Home button (top of the left
+                # bar) and paw it, instead of the window's X
+                hx, hy = l + 38, t + 128
+                x = max(scr.left(), min(hx - cat.width() // 2,
+                                        scr.right() - cat.width()))
+                y = hy + 30 - cat._feet_offset()
             if cat.perch_hwnd is not None:
                 cat._end_perch(go_home=False)
             cat.state = IDLE
@@ -4696,8 +4743,7 @@ class Manager(QObject):
             self._ac_job = {"hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
             if entry == "__shorts__":
-                cat.say(random.choice(["no Shorts! 📵", "doomscroll denied 😾",
-                                       "Shorts? not today."]), 2.0)
+                cat.say("no YT Shorts for you 📵", 2.5)
             return
         if now - job["t0"] > 14 or cat.dragging:
             self._ac_job = None                            # give up
@@ -4708,7 +4754,7 @@ class Manager(QObject):
                 job["t1"] = now
                 cat.jump_until = now + 0.45                # the swat
                 cat.say("*swat* 🐾", 1.2)
-                if job["kind"] == "tab":
+                if job["kind"] in ("tab", "home"):
                     try:
                         ac.bring_front(job["hwnd"])
                     except Exception:
@@ -4724,8 +4770,10 @@ class Manager(QObject):
                     ok = ac.close(job["hwnd"], job["kind"])
             except Exception:
                 ok = False
-            if not ok and job["kind"] == "tab":
+            if not ok and job["kind"] in ("tab", "home"):
                 cat.say("couldn't reach that tab 😿", 2.0)
+            elif ok and job["kind"] == "home":
+                cat.say("no YT Shorts for you 📵", 2.5)
             self._ac_recent = getattr(self, "_ac_recent", {})
             self._ac_recent[job["hwnd"]] = now
             job["step"] = "down"
@@ -4757,6 +4805,7 @@ class Manager(QObject):
                 def look(k=key, h=hwnd):
                     url = WinCloser.browser_url(h).lower()
                     cache[k] = ("/shorts/" in url)
+                    self._shorts_dbg = f"{k[1][:60]!r} -> {url[:90]!r}"
                 threading.Thread(target=look, daemon=True).start()
         return None
 
