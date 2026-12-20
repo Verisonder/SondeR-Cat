@@ -486,6 +486,9 @@ class InputWatcher:
         }
         self.last_scroll = 0.0
         self.scroll_accum = 0.0
+        self.last_click = 0.0         # any mouse button, anywhere
+        self.click_held = False
+        self.key_zone = "km"          # left / middle / right of the keyboard
         self.kb_ok = self.mouse_ok = False
         self._down = set()
         try:
@@ -512,7 +515,8 @@ class InputWatcher:
         self._ms = None
         try:
             from pynput import mouse
-            self._ms = mouse.Listener(on_scroll=self._on_scroll)
+            self._ms = mouse.Listener(on_scroll=self._on_scroll,
+                                      on_click=self._on_click)
             self._ms.daemon = True
             self._ms.start()
         except Exception:
@@ -581,6 +585,7 @@ class InputWatcher:
         except Exception:
             pass
         self.last_key = now
+        self.key_zone = self._zone_of(key)
         self.key_count += 1          # drives the typing-paw alternation
         self.key_times.append(now)
         if self.on_event:
@@ -588,6 +593,33 @@ class InputWatcher:
                 self.on_event()
             except Exception:
                 pass
+
+    _ZONE_L = set("`1234qwerasdfzxcv")
+    _ZONE_R = set("90-=iop[]\\kl;'#,./")
+    _ZONE_R_NAMES = {"enter", "backspace", "delete", "up", "down", "left",
+                     "right", "home", "end", "page_up", "page_down"}
+
+    def _zone_of(self, key):
+        """Which end of the cat's keyboard a key is on (QWERTY layout)."""
+        try:
+            ch = getattr(key, "char", None)
+            if isinstance(ch, str) and ch:
+                c = ch.lower()
+                if c in self._ZONE_L:
+                    return "kl"
+                if c in self._ZONE_R:
+                    return "kr"
+                return "km"
+            if getattr(key, "name", None) in self._ZONE_R_NAMES:
+                return "kr"
+        except Exception:
+            pass
+        return "km"
+
+    def _on_click(self, _x, _y, _button, pressed):
+        self.click_held = bool(pressed)
+        if pressed:
+            self.last_click = time.time()
 
     def _native_scroll(self, amount):
         self.last_scroll = time.time()
@@ -661,7 +693,8 @@ class InputWatcher:
         try:
             if self._ms is not None and not self._ms.is_alive():
                 from pynput import mouse
-                self._ms = mouse.Listener(on_scroll=self._on_scroll)
+                self._ms = mouse.Listener(on_scroll=self._on_scroll,
+                                      on_click=self._on_click)
                 self._ms.daemon = True
                 self._ms.start()
         except Exception:
@@ -8222,6 +8255,27 @@ class CatWindow(QWidget):
         scr = (self.screen() or QGuiApplication.primaryScreen()).geometry()
         return (self.x() + self.width() // 2) > (scr.left() + scr.right()) // 2
 
+    def _art_desk(self, moving):
+        """Bongo-style desk: the cat sits at a keyboard and mouse and copies
+        you. Left paw hits the keyboard (left/middle/right, from the key you
+        pressed); right paw clicks the mouse when you click."""
+        if not CAT_ART.has("desk_up") or moving or self.dragging:
+            return None
+        inp = self.mgr.inputs
+        t = time.time()
+        if self.state in (KNEAD, OVERHEAT):
+            pass                                  # typing
+        elif (self.state == IDLE and t - inp.last_click < 2.5
+              and not self.mgr.cfg["global"].get("guard_mode", False)):
+            pass                                  # mousing around
+        else:
+            return None
+        clicked = inp.click_held or t - inp.last_click < 0.14
+        down = inp.key_held() or t - inp.last_key < 0.12
+        name = ("desk_" + (inp.key_zone if down else "up")
+                + ("_c" if clicked else ""))
+        return name if CAT_ART.has(name) else "desk_up"
+
     def _art_frame(self, now):
         """(pose, mirrored) for the new-style cat. Mirrored front poses swap
         the tail side; side poses (walk/run) face right, so mirror = left."""
@@ -8241,6 +8295,9 @@ class CatWindow(QWidget):
         if (now < self.startle_until and self.state == IDLE and not moving
                 and CAT_ART.has("startle")):
             return "startle", self.flip           # jolted: wide eyes, mouth open
+        desk = self._art_desk(moving)
+        if desk:
+            return desk, False
         # Direction of travel from the window's ACTUAL motion (works for every
         # kind of movement: glides, chasing the cursor, perch trips). Mostly
         # vertical travel uses the jump poses (airborne on the way, a landing
@@ -8501,6 +8558,19 @@ class CatWindow(QWidget):
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
             p.drawImage(QRectF(x, y, w, h), img)
         sx, sy = w / max(1, f["w"]), h / max(1, f["h"])
+        if name.startswith("desk_") and name.endswith("_c") and "mouse" in f:
+            mx, my = f["mouse"]
+            p.save()
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor(255, 255, 255, 235), max(1.5, 4 * sx))
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            ox, oy = x + (mx + 30) * sx, y + (my - 26) * sy
+            for ang in (-60, -25, 10):            # little "click!" lines
+                a = math.radians(ang)
+                p.drawLine(QPointF(ox + math.cos(a) * 6 * sx, oy + math.sin(a) * 6 * sy),
+                           QPointF(ox + math.cos(a) * 20 * sx, oy + math.sin(a) * 20 * sy))
+            p.restore()
         if name.startswith("scroll_") and "strip" in f:
             self._paint_art_paper(p, now, f, flip, x, y, sx, sy)
         if name == "guard" and "lens" in f:       # beam origin for the torch
