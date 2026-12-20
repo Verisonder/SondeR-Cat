@@ -8322,7 +8322,8 @@ class CatWindow(QWidget):
         y = r.top() + py * k * g
         hanging = (name in ("dangle", "dangle_l")
                    and (self.dragging or self.state == DRAG))
-        if hanging:
+        grab = f.get("grab") if hanging else None
+        if hanging and not grab:
             y = r.top() + 6 * k * g               # hang from the raised paws
         anchor = f["w"] - 1 - f["cx"] if flip else f["cx"]
         cx = x + anchor * k * g                   # the pose's centre line
@@ -8356,6 +8357,10 @@ class CatWindow(QWidget):
                 w, h = w * fit, h * fit
                 y = bot - h
         x = cx - w * (anchor / max(1, f["w"]))
+        if grab:                                  # held by the scruff: that
+            gx = (f["w"] - 1 - grab[0]) if flip else grab[0]   # spot sits
+            x = self.width() / 2 - gx * k * g     # right under the pointer
+            y = TOP_MARGIN + 10 * k * g - grab[1] * k * g
         # land on whole screen pixels so nothing gets resampled
         x, y = round(x * dpr) / dpr, round(y * dpr) / dpr
         exact = abs(w - img.width() * g) < 0.01 and abs(h - img.height() * g) < 0.01
