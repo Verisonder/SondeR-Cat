@@ -5530,12 +5530,19 @@ class SettingsWindow(QWidget):
     def _fill_pic(self, cat):
         from PySide6.QtGui import QPixmap
         try:
+            # draw at the screen's real pixels (display scaling) so it's sharp
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            side = int(64 * dpr)
             if cat._new_art():
-                img, _e = CAT_ART.scaled("sit_a", 60.0 / CAT_ART.sit_h)
+                img = CAT_ART.full("sit_a")          # one resize from full size
             else:
                 img = cat._frame_image("sit_a", False)
-            self.pic.setPixmap(QPixmap.fromImage(img).scaled(
-                64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            pm = QPixmap.fromImage(img.scaled(
+                side, side, Qt.KeepAspectRatio,
+                Qt.SmoothTransformation if cat._new_art()
+                else Qt.FastTransformation))
+            pm.setDevicePixelRatio(dpr)
+            self.pic.setPixmap(pm)
         except Exception:
             pass
 
