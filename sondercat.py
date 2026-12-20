@@ -8812,6 +8812,18 @@ class CatWindow(QWidget):
             tilt += math.sin(now * 18) * self.wobble
         if name == "parachute":                   # gentle pendulum swing
             tilt += math.sin(now * 2.0) * 5.0
+        want_jt = 0.0
+        if name.startswith("jet_") and self.glide_target is not None:
+            # lean into the flight: straight up = upright, sideways = tilted
+            ddx = self.glide_target.x() - self.x()
+            ddy = self.glide_target.y() - self.y()
+            if abs(ddx) + abs(ddy) > 1:
+                want_jt = 40.0 * ddx / (abs(ddx) + abs(ddy))
+        jt = getattr(self, "_jet_tilt", 0.0)
+        jt += (want_jt - jt) * 0.15
+        self._jet_tilt = jt if name.startswith("jet_") else 0.0
+        if name.startswith("jet_"):
+            tilt += jt
         if abs(tilt) > 0.3:
             if grab:                              # pivot = the scruff itself
                 pc = QPointF(x + gx * k * g, y + grab[1] * k * g)
