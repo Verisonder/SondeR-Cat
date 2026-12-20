@@ -8342,12 +8342,21 @@ class CatWindow(QWidget):
             return None
         inp = self.mgr.inputs
         t = time.time()
-        if self.state in (KNEAD, OVERHEAT):
-            pass                                  # typing
-        elif (self.state == IDLE and t - inp.last_click < 2.5
-              and not self.mgr.cfg["global"].get("guard_mode", False)):
-            pass                                  # mousing around
-        else:
+        # only real typing opens the desk: 3+ key presses in a row (each
+        # within a second of the last). Once open it stays while you keep
+        # typing or clicking, and closes 2.5 s after the last input.
+        if not getattr(self, "_desk_on", False):
+            ks = list(inp.key_times)[-3:]
+            if (len(ks) == 3 and t - ks[-1] < 1.0
+                    and ks[1] - ks[0] < 1.0 and ks[2] - ks[1] < 1.0):
+                self._desk_on = True
+        if getattr(self, "_desk_on", False):
+            busy = self.state in (KNEAD, OVERHEAT) or (
+                self.state == IDLE
+                and t - max(inp.last_key, inp.last_click) < 2.5)
+            if not busy or self.mgr.cfg["global"].get("guard_mode", False):
+                self._desk_on = False
+        if not getattr(self, "_desk_on", False):
             return None
         clicked = inp.click_held or t - inp.last_click < 0.14
         down = inp.key_held() or t - inp.last_key < 0.12
@@ -8459,6 +8468,8 @@ class CatWindow(QWidget):
         if self.state == PEEK:
             return "peek", False
         if self.state in (KNEAD, OVERHEAT):
+            if CAT_ART.has("desk_up"):            # a key or two: no desk yet
+                return "sit_a", face
             return ("type_a" if (self.mgr.inputs.key_count & 1)
                     else "type_b"), face
         if self.state == SCROLLPLAY:
