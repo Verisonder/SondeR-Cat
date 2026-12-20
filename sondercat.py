@@ -7296,7 +7296,7 @@ class CatWindow(QWidget):
             if j != "caught" and not self._chase_drop and abs(dx) < 80:
                 above = c.y() - cur.y()
                 if above > 70:                     # overhead: jump for it
-                    if getattr(self, "_cj_tries", 0) >= 4:
+                    if getattr(self, "_cj_tries", 0) >= 3:
                         self.state = IDLE          # too high, give up
                         self.chase_cooldown = now + 6
                         self._cj_tries = 0
