@@ -3888,7 +3888,7 @@ class Manager(QObject):
                 self.tray.setIcon(icon)
             self.tray.setToolTip(APP_NAME)
             if self.primary():
-                self._tray_menu = self.primary().build_menu()
+                self._tray_menu = self.primary().build_short_menu()
                 self.tray.setContextMenu(self._tray_menu)
         except Exception:
             self.tray = None
@@ -6005,6 +6005,29 @@ class CatWindow(QWidget):
         return self.gcfg.get("name", "")
 
     # -------------------------------------------------------------- menu ----
+    # the right-click / tray menu shows only these; everything else lives in
+    # the Settings window (which is still built from the full menu)
+    _SHORT_MENU = ("Minigames", "Hide at the bottom", "Come back out",
+                   "Deep sleep", "Guard mode", "Support the cat", "Updates",
+                   "Settings window", "Quit")
+
+    def build_short_menu(self):
+        menu = self.build_menu()
+        for a in list(menu.actions()):
+            if not a.isSeparator() and not a.text().replace("&", "").startswith(
+                    self._SHORT_MENU):
+                menu.removeAction(a)
+        prev_sep = True                            # tidy up the separators
+        acts = menu.actions()
+        for i, a in enumerate(acts):
+            if a.isSeparator():
+                if prev_sep or i == len(acts) - 1:
+                    menu.removeAction(a)
+                prev_sep = True
+            else:
+                prev_sep = False
+        return menu
+
     def build_menu(self):
         menu = QMenu(self)
         mgr = self.mgr
@@ -7428,7 +7451,7 @@ class CatWindow(QWidget):
             self._last_drag_x = ev.globalPosition().toPoint().x()
             self._last_drag_dir = 0
         elif ev.button() == Qt.RightButton:
-            self.build_menu().exec(ev.globalPosition().toPoint())
+            self.build_short_menu().exec(ev.globalPosition().toPoint())
 
     def mouseReleaseEvent(self, ev):
         if ev.button() == Qt.LeftButton and self.dragging:
