@@ -6691,6 +6691,11 @@ class CatWindow(QWidget):
         # but guard duty overrides it (a sleeping sentry is no sentry)
         if self.gcfg.get("force_sleep") \
                 and not self.mgr.cfg["global"].get("guard_mode", False):
+            if now < self.startle_until + 0.6 and not self.dragging:
+                # poked awake: stay jolted a moment, then doze straight off
+                self.wobble *= 0.92
+                self.update()
+                return
             if self.peeking:
                 self._unpeek(cancel=False)
             if self.state != SLEEP:
