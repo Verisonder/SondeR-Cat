@@ -146,8 +146,8 @@ except Exception:
     sys.exit(1)
 
 APP_NAME = "SondeR cat"
-APP_VERSION = "9.11.0"
-APP_BUILD = "0716ah"
+APP_VERSION = "10.0.0"
+APP_BUILD = "1220a"
 
 # Distribution channel. The GitHub build self-updates from the repo; the
 # Microsoft Store build is packaged as MSIX (read-only, Microsoft handles
@@ -3707,6 +3707,8 @@ class Manager(QObject):
         the app. Small, overwritten each time — for tracking down 'the cat
         doesn't react to X' on a real PC."""
         now = time.time()
+        if not os.environ.get("SONDERCAT_DEBUG"):
+            return
         if now < getattr(self, "_dbg_next", 0):
             return
         self._dbg_next = now + 2.0
@@ -3770,7 +3772,6 @@ class Manager(QObject):
     def tick(self):
         now = time.time()
         self._check_cmd()
-        self._input_debug()
         try:
             self._autoclose_tick(now)
         except Exception:
@@ -7941,7 +7942,10 @@ class CatWindow(QWidget):
 
     # ------------------------------------------------------------- peeking --
     def _log_event(self, text):
-        """Why the cat hid / fell asleep: last 40 events in events.log."""
+        """Why the cat hid / fell asleep (events.log). Off in releases;
+        set SONDERCAT_DEBUG=1 to turn it on."""
+        if not os.environ.get("SONDERCAT_DEBUG"):
+            return
         try:
             path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "events.log")
@@ -8000,12 +8004,14 @@ class CatWindow(QWidget):
                 elif best is None or t < best[1][1]:
                     best = (hwnd, (l, t, r, b))
                 log.append(f"  {hwnd} l={l} t={t} r={r} b={b} {why or 'ok'}")
-            try:
-                with open(os.path.join(os.path.dirname(os.path.abspath(
-                        __file__)), "drop_debug.log"), "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(log) + "\n")
-            except Exception:
-                pass
+            if os.environ.get("SONDERCAT_DEBUG"):
+                try:
+                    with open(os.path.join(os.path.dirname(os.path.abspath(
+                            __file__)), "drop_debug.log"), "w",
+                            encoding="utf-8") as fh:
+                        fh.write("\n".join(log) + "\n")
+                except Exception:
+                    pass
             if best is None:
                 return False
             hwnd, (l, t, r, b) = best
