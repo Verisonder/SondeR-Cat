@@ -6130,33 +6130,45 @@ class SettingsWindow(QWidget):
         if row == self._section and getattr(self, "_page_failed", False):
             self._show_section(row)              # retry a page that failed
 
-    def closeEvent(self, ev):
-        for m in self._old_menus:                # safe now: nothing uses them
-            m.deleteLater()
-        self._old_menus = []
-        super().closeEvent(ev)
+    # The pages are drawn from a plain-Python SNAPSHOT of the menu, taken the
+    # moment the menu is built. No menu item is held on to afterwards (on
+    # Windows those could be gone by the time a page used them). A click
+    # builds a fresh menu, finds the same item by its path and triggers it.
+    def _snap(self, acts, path):
+        out = []
+        for a in acts:
+            if a.isSeparator():
+                out.append({"sep": True})
+                continue
+            text = self._clean(a.text())
+            if not text and a.menu() is None:
+                continue                         # embedded widgets (sliders)
+            item = {"sep": False, "text": text, "path": path + [a.text()],
+                    "checkable": a.isCheckable(), "checked": a.isChecked(),
+                    "enabled": a.isEnabled(), "kids": None}
+            if a.menu() is not None:
+                item["kids"] = self._snap(a.menu().actions(), path + [a.text()])
+            out.append(item)
+        return out
 
     def _collect(self, cat):
-        """Fresh menu -> sections. Done every time a section is shown, so
-        a page never points at menu items that were rebuilt meanwhile."""
-        # Old menus are kept alive while the window is open: deleting them
-        # lets Windows hand their memory to the next menu's items, and Qt
-        # then reports those fresh items as "already deleted".
-        if self._menu is not None:
-            self._old_menus.append(self._menu)
-        self._menu = cat.build_menu()
-        sections = []
-        general = []
-        for a in self._menu.actions():
-            if a.isSeparator():
-                continue
-            if a.menu() is not None:
-                sections.append((self._clean(a.text()), a.menu().actions()))
-            elif not a.text().startswith(("Quit", "Settings window")):
-                general.append(a)
-        if general:
-            sections.insert(0, ("General 🐾", general))
-        return sections
+        menu = cat.build_menu()
+        try:
+            sections = []
+            general = []
+            for a in menu.actions():
+                if a.isSeparator():
+                    continue
+                if a.menu() is not None:
+                    sections.append((self._clean(a.text()),
+                                     self._snap(a.menu().actions(), [a.text()])))
+                elif not a.text().startswith(("Quit", "Settings window")):
+                    general.append(a)
+            if general:
+                sections.insert(0, ("General 🐾", self._snap(general, [])))
+            return sections
+        finally:
+            menu.deleteLater()
 
     def rebuild(self):
         cat = self._cat()
@@ -6168,36 +6180,36 @@ class SettingsWindow(QWidget):
         self._sections = self._collect(cat)
         self.nav.blockSignals(True)
         self.nav.clear()
-        for title, _acts in self._sections:
+        for title, _items in self._sections:
             self.nav.addItem(title)
         self.nav.blockSignals(False)
         row = min(self._section, len(self._sections) - 1)
         self.nav.setCurrentRow(row)
         self._show_section(row)
 
+    def _log_err(self, what):
+        err = traceback.format_exc()
+        for path in (ERROR_LOG, os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "settings_error.log")):
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                             f"{what}\n{err}\n")
+            except Exception:
+                pass
+
     def _show_section(self, row):
         if row < 0 or row >= len(getattr(self, "_sections", [])):
             return
         self._section = row
-        title = self._sections[row][0]
+        title, items = self._sections[row]
         try:
-            cat = self._cat()
-            fresh = dict(self._collect(cat)) if cat is not None else {}
-            acts = fresh.get(title, self._sections[row][1])
-            self._build_page(title, acts)
+            self._build_page(title, items)
             self._page_failed = False
         except Exception:
             self._page_failed = True
-            err = traceback.format_exc()
-            for path in (ERROR_LOG, os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)),
-                    "settings_error.log")):
-                try:
-                    with open(path, "a", encoding="utf-8") as fh:
-                        fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-                                 f"settings page {title!r}\n{err}\n")
-                except Exception:
-                    pass
+            self._log_err(f"settings page {title!r}")
             page = QWidget()
             page.setObjectName("page")
             lay = QVBoxLayout(page)
@@ -6212,7 +6224,7 @@ class SettingsWindow(QWidget):
             lay.addStretch(1)
             self.scroll.setWidget(page)
 
-    def _build_page(self, title, acts):
+    def _build_page(self, title, items):
         page = QWidget()
         page.setObjectName("page")
         lay = QVBoxLayout(page)
@@ -6221,27 +6233,46 @@ class SettingsWindow(QWidget):
         hl = self._QLabel(title)
         hl.setObjectName("title")
         lay.addWidget(hl)
-        self._add_actions(lay, acts)
+        self._add_items(lay, items)
         lay.addStretch(1)
         self.scroll.setWidget(page)
 
-    def _fire(self, act):
-        act.trigger()
+    def _fire(self, path):
+        """Find the item again in a FRESH menu (by its path) and trigger it."""
+        cat = self._cat()
+        if cat is None:
+            return
+        menu = cat.build_menu()
+        try:
+            acts = menu.actions()
+            hit = None
+            for i, t in enumerate(path):
+                hit = next((a for a in acts if a.text() == t), None)
+                if hit is None:
+                    break
+                if i < len(path) - 1:
+                    acts = hit.menu().actions() if hit.menu() else []
+            if hit is not None:
+                hit.trigger()
+        except Exception:
+            self._log_err(f"settings click {path!r}")
+        finally:
+            menu.deleteLater()
         QTimer.singleShot(200, self.rebuild)        # show the new state
 
-    def _add_actions(self, lay, acts):
+    def _add_items(self, lay, items):
         from PySide6.QtWidgets import QCheckBox, QRadioButton, QPushButton
-        checkable = [a for a in acts if a.isCheckable() and not a.isSeparator()
-                     and a.menu() is None]
-        on = sum(a.isChecked() for a in checkable)
+        checkable = [i for i in items if not i["sep"] and i["checkable"]
+                     and i["kids"] is None]
+        on = sum(i["checked"] for i in checkable)
         # a pick-one list (sizes, colours, timers…) vs independent switches
         as_radio = (len(checkable) >= 3 and on <= 1) or (len(checkable) == 2 and on == 1)
-        for a in acts:
-            if a.isSeparator():
+        for it in items:
+            if it["sep"]:
                 lay.addSpacing(6)
                 continue
-            text = self._clean(a.text())
-            if a.menu() is not None:
+            text = it["text"]
+            if it["kids"] is not None:
                 g = self._QLabel(text)
                 g.setObjectName("group")
                 lay.addWidget(g)
@@ -6250,21 +6281,21 @@ class SettingsWindow(QWidget):
                 bl = QVBoxLayout(box)
                 bl.setContentsMargins(12, 8, 12, 8)
                 bl.setSpacing(2)
-                self._add_actions(bl, a.menu().actions())
+                self._add_items(bl, it["kids"])
                 lay.addWidget(box)
                 continue
-            if a.isCheckable():
+            if it["checkable"]:
                 w = QRadioButton(text) if as_radio else QCheckBox(text)
-                w.setChecked(a.isChecked())
+                w.setChecked(it["checked"])
                 w.setAutoExclusive(False)
-                w.setEnabled(a.isEnabled())
-                w.clicked.connect(lambda _c=False, act=a: self._fire(act))
-            elif not a.isEnabled():
+                w.setEnabled(it["enabled"])
+                w.clicked.connect(lambda _c=False, p=it["path"]: self._fire(p))
+            elif not it["enabled"]:
                 w = self._QLabel(text)
                 w.setObjectName("sub")
             else:
                 w = QPushButton(text)
-                w.clicked.connect(lambda _c=False, act=a: self._fire(act))
+                w.clicked.connect(lambda _c=False, p=it["path"]: self._fire(p))
             lay.addWidget(w)
 
 
