@@ -5764,6 +5764,7 @@ class CatWindow(QWidget):
         self.bubble_color = None
         self.jump_until = 0.0
         self.startle_cooldown = 0.0
+        self.startle_until = 0.0         # showing the startled pose
         self.knead_hyst = False
         self.last_overheat_say = 0.0
         self.last_scroll_say = 0.0
@@ -6742,6 +6743,7 @@ class CatWindow(QWidget):
                 and now > self.startle_cooldown
                 and not mgr.guide_active):
             self.startle_cooldown = now + 6
+            self.startle_until = now + 0.9
             self.jump_until = now + 0.7
             self.wobble = 10
             self.say("!!!", 1.2)
@@ -7128,10 +7130,19 @@ class CatWindow(QWidget):
                 self._corner_naps = False
                 self._corner_until = 0.0
                 self.next_corner_at = time.time() + random.uniform(120, 300)
-                if self.state == SLEEP:
-                    self.state = IDLE
-                    self.sleep_at = time.time() + self.gcfg["sleep_seconds"]
-                    self.say(random.choice(["mrrp?", "hm? 🐱", "*yawn*"]), 1.5)
+            if self.state == SLEEP and not self.peeking:
+                # poked while asleep: jolts awake instead of being picked up
+                t = time.time()
+                self.state = IDLE
+                self.sleep_at = t + self.gcfg["sleep_seconds"]
+                self.startle_until = t + 1.1
+                self.startle_cooldown = t + 2
+                self.jump_until = t + 0.45
+                self.wobble = 10
+                self.say(random.choice(["!!!", "WHA-?! 🙀", "hsss!! 🙀",
+                                        "HUH?!", "I'm up! I'm up!"]), 1.4)
+                self.update()
+                return
             if self.peeking:
                 if self.gcfg.get("hide_mode", False):
                     return              # firm hide: only the menu wakes it
@@ -8222,6 +8233,9 @@ class CatWindow(QWidget):
             return ("dangle_l" if CAT_ART.has("dangle_l") else "dangle"), False
         if moving and getattr(self, "_falling", False):
             return "dangle", False
+        if (now < self.startle_until and self.state == IDLE and not moving
+                and CAT_ART.has("startle")):
+            return "startle", self.flip           # jolted: wide eyes, mouth open
         # Direction of travel from the window's ACTUAL motion (works for every
         # kind of movement: glides, chasing the cursor, perch trips). Mostly
         # vertical travel uses the jump poses (airborne on the way, a landing
