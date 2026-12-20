@@ -7246,17 +7246,77 @@ class CatWindow(QWidget):
         c = self.mapToGlobal(self.cat_rect().center())
         return math.hypot(cur.x() - c.x(), cur.y() - c.y())
 
+    _CJ_DUR = 0.42                       # one small hop, take-off to landing
+    _CJ_CROUCH = 0.14                    # wind-up before it springs
+
+    def _chase_jump(self, cur, now, dt):
+        """Gravity chase: under the pointer, the cat LEAPS at it. Returns
+        'caught', 'air' (mid-leap, keep going) or None (on the floor)."""
+        t0 = getattr(self, "_cj_t0", None)
+        if t0 is None:
+            return None
+        f = (now - t0 - self._CJ_CROUCH) / self._CJ_DUR
+        floor = self._floor_y()
+        if f < 0:
+            return "air"                          # crouching
+        if f >= 1.0:                               # landed
+            self._cj_t0 = None
+            self.move(self.x(), floor)
+            self._sync_float()
+            if getattr(self, "_cj_caught", False):
+                return "caught"
+            self._cj_tries = getattr(self, "_cj_tries", 0) + 1
+            return None
+        # drift sideways with the pointer while airborne
+        c = self.mapToGlobal(self.cat_rect().center())
+        self._fx += max(-260 * dt, min(260 * dt, cur.x() - c.x()))
+        h = self._cj_h * math.sin(math.pi * f)
+        self._fy = floor - h
+        self.move(int(round(self._fx)), int(round(self._fy)))
+        if 0.25 < f < 0.75 and not getattr(self, "_cj_caught", False):
+            head = self.mapToGlobal(self.cat_rect().center())
+            head.setY(self.mapToGlobal(self.cat_rect().topLeft()).y()
+                      + self.cat_rect().height() // 4)
+            if math.hypot(cur.x() - head.x(), cur.y() - head.y()) < 75:
+                self._cj_caught = True             # got it in mid-air!
+        return "air"
+
     def _chase_step(self, cur, now, dt):
         c = self.mapToGlobal(self.cat_rect().center())
         dx, dy = cur.x() - c.x(), cur.y() - c.y()
         if self._gravity():
-            # gravity: run along the floor under the pointer (jetpack down
-            # first if it starts up high)
+            # gravity: run along the floor under the pointer, and leap up at
+            # it when it's overhead (drops down first if it starts up high)
+            j = self._chase_jump(cur, now, dt)
+            if j == "air":
+                return
             dy = self._floor_y() - self.y()
             self._jet = False
             self._chase_drop = dy > 6             # hops down first
+            if j != "caught" and not self._chase_drop and abs(dx) < 80:
+                above = c.y() - cur.y()
+                if above > 70:                     # overhead: jump for it
+                    if getattr(self, "_cj_tries", 0) >= 4:
+                        self.state = IDLE          # too high, give up
+                        self.chase_cooldown = now + 6
+                        self._cj_tries = 0
+                        self.say(random.choice(["hmph. too high 😾",
+                                                "I'll get you later.",
+                                                "not worth it."]), 2.0)
+                        return
+                    self._cj_t0 = now
+                    self._cj_caught = False
+                    self._cj_h = float(min(above + 10,
+                                           0.8 * self.cat_rect().height()))
+                    self._sync_float()
+                    return
+            if j == "caught":
+                dx, dy = 0, 0                      # landed with it: caught
+            elif abs(dx) >= 80:
+                dy = dy if self._chase_drop else 0
         d = math.hypot(dx, dy)
         if d < 70:
+            self._cj_tries = 0
             self._jet = False
             self._chase_drop = False
             self.state = IDLE
@@ -8440,6 +8500,10 @@ class CatWindow(QWidget):
             return ("dangle_l" if CAT_ART.has("dangle_l") else "dangle"), False
         if moving and getattr(self, "_falling", False):
             return "dangle", False
+        if self.state == CHASE and getattr(self, "_cj_t0", None) is not None:
+            f = (now - self._cj_t0 - self._CJ_CROUCH) / self._CJ_DUR
+            return ("jump_1" if f < 0 else "jump_2" if f < 0.8
+                    else "jump_3" if f < 0.92 else "jump_4"), self.flip
         if self.state == CHASE and getattr(self, "_chase_drop", False):
             return "dangle", False                # dropping to the floor
         if (getattr(self, "_jet", False) and (moving or self.state == CHASE)
@@ -8673,7 +8737,7 @@ class CatWindow(QWidget):
             lift = abs(math.sin(ph)) * 10 * k * g
         if name.startswith("jet_"):               # hovering bob
             lift = math.sin(now * 7.0) * 5 * k * g
-        if name == "jump_2":                      # airborne: up and down
+        if name == "jump_2" and now < self.jump_until:   # airborne: up and down
             j0 = getattr(self, "_art_j0", now)
             fj = (now - j0) / max(0.2, self.jump_until - j0)
             lift = math.sin(max(0.0, min(1.0, (fj - 0.18) / 0.5))
