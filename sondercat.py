@@ -382,6 +382,20 @@ def custom_palette(body_hex):
 
 # --------------------------------------------------- global input watchers ---
 
+def dpr_of(raw):
+    """Display scaling of the screen a physical-pixel rect sits on."""
+    try:
+        for scr in QGuiApplication.screens():
+            d = scr.devicePixelRatio() or 1.0
+            g = scr.geometry()
+            cx, cy = (raw[0] + raw[2]) / 2 / d, (raw[1] + raw[3]) / 2 / d
+            if g.contains(int(cx), int(cy)):
+                return d
+        return QGuiApplication.primaryScreen().devicePixelRatio() or 1.0
+    except Exception:
+        return 1.0
+
+
 class WinCloser:
     """Finds open windows / active browser tabs that match the block list,
     and closes them (a window gets WM_CLOSE; a browser tab gets Ctrl+W, but
@@ -549,6 +563,18 @@ class WinCloser:
         # a tab: Ctrl+W, but ONLY into that browser window
         if int(u.GetForegroundWindow() or 0) != int(hwnd):
             return False
+        if kind == "home_click":                   # press YouTube's Home button
+            raw = self.rect_raw(hwnd)
+            if raw is None:
+                return False
+            pt = self.wt.POINT()
+            u.GetCursorPos(self.ct.byref(pt))
+            u.SetCursorPos(raw[0] + int(self.home_dx * dpr_of(raw)),
+                           raw[1] + int(self.home_dy * dpr_of(raw)))
+            u.mouse_event(0x0002, 0, 0, 0, 0)      # left down
+            u.mouse_event(0x0004, 0, 0, 0, 0)      # left up
+            u.SetCursorPos(pt.x, pt.y)             # pointer goes right back
+            return True
         if kind == "home":                         # leave for YouTube's home
             for vk, up in ((0x11, 0), (0x4C, 0), (0x4C, 2), (0x11, 2)):
                 u.keybd_event(vk, 0, up, 0)        # Ctrl+L: address bar
@@ -560,6 +586,14 @@ class WinCloser:
         for vk, up in ((0x11, 0), (0x57, 0), (0x57, 2), (0x11, 2)):
             u.keybd_event(vk, 0, up, 0)
         return True
+
+    home_dx, home_dy = 37, 118                 # YouTube Home icon (logical px)
+
+    def rect_raw(self, hwnd):
+        r = self.wt.RECT()
+        if not self.u.GetWindowRect(hwnd, self.ct.byref(r)):
+            return None
+        return (r.left, r.top, r.right, r.bottom)
 
     def type_text(self, text):
         """Type text into the focused box (Unicode key events)."""
@@ -4779,7 +4813,10 @@ class Manager(QObject):
                     m = ac.title(job["hwnd"]) == job["title"]
                 else:
                     m = ac.match([job["entry"]], job["hwnd"])  # still that one?
-                if m:
+                if m and job["kind"] == "home":
+                    ok = ac.close(job["hwnd"], "home_click")
+                    job["fallback_at"] = now + 1.5
+                elif m:
                     ok = ac.close(job["hwnd"], job["kind"])
             except Exception:
                 ok = False
@@ -4791,9 +4828,25 @@ class Manager(QObject):
             self._ac_recent[job["hwnd"]] = now
             job["step"] = "down"
             job["t2"] = now
-        elif job["step"] == "down" and now - job["t2"] > 0.7:
-            self._ac_job = None
-            cat._settle_by_gravity()                       # back down
+        elif job["step"] == "down":
+            fb = job.get("fallback_at")
+            if fb and now > fb:
+                job["fallback_at"] = None
+                try:
+                    # the Home button didn't take us off the Short: use the
+                    # address bar instead
+                    if ac.title(job["hwnd"]) == job["title"]:
+                        ac.bring_front(job["hwnd"])
+                        ac.close(job["hwnd"], "home")
+                except Exception:
+                    pass
+            if now - job["t2"] > 0.7 and not job.get("fallback_at"):
+                self._ac_job = None
+                if cat.peeking:                            # never stuck up there
+                    cat.peeking = False
+                    cat.manual_peek = False
+                    cat.state = IDLE
+                cat._settle_by_gravity()                   # back down
 
     def _shorts_hit(self, ac):
         """A browser window whose open tab is a YouTube Short. The window
@@ -7383,6 +7436,8 @@ class CatWindow(QWidget):
 
         want_peek = (self.manual_peek or mgr.fullscreen_active
                      or self.gcfg.get("hide_mode", False))
+        if getattr(mgr, "_ac_job", None) is not None and self.index == 0:
+            want_peek = False              # busy closing something
         if self.mgr.cfg["global"].get("guard_mode", False):
             want_peek = False              # on duty: no hiding/peeking
             self.sleep_at = now + self.gcfg["sleep_seconds"]  # never doze off
