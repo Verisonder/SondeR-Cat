@@ -8100,21 +8100,37 @@ class CatWindow(QWidget):
         if self.state == DRAG or self.dragging or (
                 moving and getattr(self, "_falling", False)):
             return "dangle", False
-        # mostly-vertical trips (up to a window, down to the floor) use the
-        # jump poses: airborne on the way, then a landing when it arrives
+        # Direction of travel from the window's ACTUAL motion (works for every
+        # kind of movement: glides, chasing the cursor, perch trips). Mostly
+        # vertical travel uses the jump poses (airborne on the way, a landing
+        # on arrival); the side-view walk/run is only for sideways travel.
+        px_, py_, pt_ = getattr(self, "_art_pos", (self.x(), self.y(), now))
+        dt_ = max(1e-3, now - pt_)
+        vx = (self.x() - px_) / dt_
+        vy = (self.y() - py_) / dt_
+        self._art_pos = (self.x(), self.y(), now)
+        svx, svy = getattr(self, "_art_vel", (0.0, 0.0))
+        svx += (vx - svx) * 0.35
+        svy += (vy - svy) * 0.35
+        self._art_vel = (svx, svy)
+        travelling = (moving or self.state == CHASE) and not self.dragging
+        gdx = svx
         vert = False
-        if moving:
-            gdx = self.glide_target.x() - self.x()
-            gdy = self.glide_target.y() - self.y()
-            vert = ((abs(gdy) > 1.2 * abs(gdx) and abs(gdy) > 12)
-                    or getattr(self, "_art_vert", None) is not None)
-            if vert:
-                self._art_vert = (now, gdx)
+        if travelling and math.hypot(svx, svy) > 40:
+            was = getattr(self, "_art_vert", None) is not None
+            # hysteresis so a diagonal doesn't flicker between poses
+            vert = abs(svy) > (0.9 if was else 1.3) * abs(svx)
+        if vert:
+            self._art_vert = (now, svx)
         elif getattr(self, "_art_vert", None):
             t_end, _dx = self._art_vert
-            self._art_vert = None
-            if now - t_end < 0.25:              # just arrived from a jump
-                self._art_land = now
+            if now - t_end > 0.12:              # vertical travel just ended
+                self._art_vert = None
+                if not travelling or math.hypot(svx, svy) < 40:
+                    self._art_land = now
+            else:
+                vert = True                     # ride out tiny wobbles
+                gdx = _dx
         if vert:
             return "jump_2", gdx < 0
         land = getattr(self, "_art_land", 0.0)
