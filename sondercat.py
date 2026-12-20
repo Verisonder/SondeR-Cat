@@ -7671,6 +7671,14 @@ class CatWindow(QWidget):
         except Exception:
             return 1.0
 
+    def _perch_headroom(self):
+        """How much screen the cat needs above a window top to sit on it:
+        its own height (ears included), not the empty margin above it."""
+        if self._new_art() and CAT_ART.has("sit_a"):
+            f = CAT_ART.frames["sit_a"]
+            return int((f["gy"] - f.get("top", 0)) * self._art_k() * self.grow) + 6
+        return self._feet_offset()
+
     def _perch_targets(self):
         """Visible, non-minimized, decent-sized top-level windows."""
         if platform.system() != "Windows":
@@ -7704,7 +7712,7 @@ class CatWindow(QWidget):
                     l_, t_, r_, b_ = rect
                     if r_ - l_ < 380 or b_ - t_ < 260:
                         return True
-                    if t_ - self._feet_offset() < 8:
+                    if t_ - self._perch_headroom() < 4:
                         return True          # no headroom for the cat
                     xs = self._visible_top_xs(hwnd, raw)
                     if not xs:
