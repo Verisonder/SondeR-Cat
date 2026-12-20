@@ -6554,6 +6554,7 @@ class CatWindow(QWidget):
             # mochi: hangs slightly stretched, pulls longer with speed
             speed = (curp - self._drag_prev_cursor).manhattanLength()
             self._drag_prev_cursor = curp
+            self._swing_step(curp.x())
             want = min(1.40, 1.06 + speed / 180.0)
             self.mochi += (want - self.mochi) * 0.30
             self.state = DRAG
@@ -7096,6 +7097,7 @@ class CatWindow(QWidget):
                 self.width() // 2,
                 TOP_MARGIN + int(1.5 * self.scale))
             self._drag_prev_cursor = ev.globalPosition().toPoint()
+            self._sw_t = None                     # swing starts still
             self._drag_room = int(0.42 * sprites.GRID_H * self.scale)
             if self._new_art():
                 # the new cat hangs from its raised paws at the box top;
@@ -7127,6 +7129,40 @@ class CatWindow(QWidget):
                          "nice try. resuming patrol."]), 2.2)
                     self._glide_to(post, speed=600)
             self.mgr.save_all()
+
+    def _swing_step(self, cur_x):
+        """Held by the scruff: the body is a pendulum hanging from the
+        pointer. Moving the pointer sideways makes the legs lag behind and
+        swing back; the scruff itself never leaves the pointer."""
+        t = time.monotonic()
+        t0 = getattr(self, "_sw_t", None)
+        if t0 is None or t - t0 > 0.5:            # fresh grab: hang still
+            self._sw_t, self._sw_x, self._sw_vx = t, cur_x, 0.0
+            self._sw_th, self._sw_om = 0.0, 0.0
+            return
+        dt = t - t0
+        if dt < 0.004:
+            return
+        self._sw_t = t
+        vx = (cur_x - self._sw_x) / dt
+        self._sw_x = cur_x
+        a_s = 1.0 - math.exp(-dt / 0.035)         # smooth the pointer speed
+        vx_s = self._sw_vx + (vx - self._sw_vx) * a_s
+        acc = max(-25000.0, min(25000.0, (vx_s - self._sw_vx) / dt))
+        self._sw_vx = vx_s
+        L = max(30.0, 180.0 * self._art_k() * self.grow)   # pivot -> body
+        th, om = self._sw_th, self._sw_om
+        n = max(1, int(dt / 0.008) + 1)
+        h = dt / n
+        for _ in range(n):                        # pendulum on a moving pivot
+            al = -(49.0 * math.sin(th)) + (acc / L) * math.cos(th) - 3.4 * om
+            om += al * h
+            th += om * h
+        lim = 0.5
+        if abs(th) > lim:                         # don't fling it round
+            th = math.copysign(lim, th)
+            om *= -0.3
+        self._sw_th, self._sw_om = th, om
 
     def mouseMoveEvent(self, ev):
         gp = ev.globalPosition().toPoint()
@@ -8328,7 +8364,7 @@ class CatWindow(QWidget):
         anchor = f["w"] - 1 - f["cx"] if flip else f["cx"]
         cx = x + anchor * k * g                   # the pose's centre line
         bottom = y + h                            # feet on the floor line
-        if self.mochi > 1.02:                     # mochi: sag from the paws
+        if self.mochi > 1.02 and not grab:        # mochi: sag from the paws
             h *= self.mochi
             w /= self.mochi ** 0.5
         elif self.state == DANCE:                 # groove: bounce + sway
@@ -8366,13 +8402,18 @@ class CatWindow(QWidget):
         exact = abs(w - img.width() * g) < 0.01 and abs(h - img.height() * g) < 0.01
         p.save()
         tilt = 0.0
-        if self.wobble > 0.5:
+        if grab:                                  # swings from the scruff
+            tilt = math.degrees(getattr(self, "_sw_th", 0.0))
+        elif self.wobble > 0.5:
             tilt += math.sin(now * 18) * self.wobble
         if name == "parachute":                   # gentle pendulum swing
             tilt += math.sin(now * 2.0) * 5.0
         if abs(tilt) > 0.3:
-            pc = QPointF(x + w / 2, y + (h * 0.1 if name == "parachute"
-                                         else h / 2))
+            if grab:                              # pivot = the scruff itself
+                pc = QPointF(x + gx * k * g, y + grab[1] * k * g)
+            else:
+                pc = QPointF(x + w / 2, y + (h * 0.1 if name == "parachute"
+                                             else h / 2))
             p.translate(pc)
             p.rotate(tilt)
             p.translate(-pc)
