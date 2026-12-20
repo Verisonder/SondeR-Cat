@@ -2988,7 +2988,7 @@ ART_FILES = ["assets/cat/cat.png", "assets/cat/cat.json"]
 ART_BOX_W, ART_BOX_H, ART_GROUND = 460, 340, 332
 ART_K = 0.085                      # screen px per art px, per Size step
 ART_SCLERA = (252, 243, 222)       # shows where the iris slides away
-ART_EYE_MAX = (6.0, 4.5)           # how far an iris may slide (art px)
+ART_EYE_MAX = (3.5, 2.5)           # how far the eyes may shift (art px)
 
 
 class CatArt:
@@ -3010,7 +3010,7 @@ class CatArt:
                       encoding="utf-8") as f:
                 meta = json.load(f)
             sheet = QImage(os.path.join(ART_DIR, "cat.png"))
-            if sheet.isNull() or int(meta.get("version", 0)) != 1:
+            if sheet.isNull() or int(meta.get("version", 0)) != 2:
                 return None
             ok, _msg = validate_art(meta, sheet.width(), sheet.height())
             if not ok:
@@ -3062,41 +3062,26 @@ class CatArt:
             tp.end()
         eyes = []
         for e in f.get("eyes", []):
-            rows = e["rows"]
-            ew, eh = len(rows[0]), len(rows)
+            # each eye is a separate patch (the eye exactly as drawn) plus a
+            # 'fill' patch (fur painted in behind it): draw the fill where
+            # the eye was, then the eye a few px toward the cursor
+            ew, eh = e["w"], e["h"]
             ex = (f["w"] - e["x"] - ew) if flip else e["x"]
-            def _mk(rr):
-                im = QImage(ew, eh, QImage.Format_ARGB32_Premultiplied)
-                im.fill(Qt.transparent)
-                for yy, row in enumerate(rr):
-                    if flip:
-                        row = row[::-1]
-                    for xx, c in enumerate(row):
-                        if c == "1":
-                            im.setPixel(xx, yy, 0xFFFFFFFF)
-                return im
-            mask = _mk(rows)
-            ring_src = _mk(e["ring"]) if e.get("ring") else None
-            x0, y0 = int(ex * k), int(e["y"] * k)
-            x1, y1 = int(math.ceil((ex + ew) * k)), int(math.ceil((e["y"] + eh) * k))
-            mw, mh = max(1, x1 - x0), max(1, y1 - y0)
-            m = mask.scaled(mw, mh, Qt.IgnoreAspectRatio,
-                            Qt.FastTransformation)      # hard edge: no ghost rims
-            patch = img.copy(x0, y0, mw, mh)
-            ring = None
-            if ring_src is not None:              # the eye outline, kept still
-                rm = ring_src.scaled(mw, mh, Qt.IgnoreAspectRatio,
-                                     Qt.FastTransformation)
-                ring = img.copy(x0, y0, mw, mh)
-                rp = QPainter(ring)
-                rp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-                rp.drawImage(0, 0, rm)
-                rp.end()
-            pp = QPainter(patch)                  # keep only the socket
-            pp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-            pp.drawImage(0, 0, m)
-            pp.end()
-            eyes.append((x0, y0, m, patch, ring))
+            eye = self.sheet.copy(e["eye"][0], e["eye"][1], ew, eh)
+            fill = self.sheet.copy(e["fill"][0], e["fill"][1], ew, eh)
+            if flip:
+                eye, fill = eye.mirrored(True, False), fill.mirrored(True, False)
+            x0, y0 = ex * k, e["y"] * k
+            sw, sh = max(1, round(ew * k)), max(1, round(eh * k))
+            eye = eye.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            fill = fill.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            if hot:
+                for im_ in (eye, fill):
+                    tp = QPainter(im_)
+                    tp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+                    tp.fillRect(im_.rect(), QColor(255, 40, 20, 110))
+                    tp.end()
+            eyes.append((x0, y0, eye, fill))
         hit = (img, eyes)
         self._scaled[key] = hit
         return hit
@@ -3120,9 +3105,9 @@ def validate_art(meta, sheet_w=None, sheet_h=None):
                                         or f["y"] + f["h"] > sheet_h):
                 return False, f"cat.json: {n} is outside the sheet"
             for e in f.get("eyes", []):
-                if not e["rows"] or any(len(r) != len(e["rows"][0])
-                                        for r in e["rows"]):
-                    return False, f"cat.json: bad eye in {n}"
+                for k in ("x", "y", "w", "h", "eye", "fill"):
+                    if k not in e:
+                        return False, f"cat.json: bad eye in {n}"
         return True, "ok"
     except Exception as e:
         return False, f"cat.json unreadable ({e})"
@@ -8273,27 +8258,20 @@ class CatWindow(QWidget):
         img, eyes = CAT_ART.scaled(name, k, flip, hot)
         if eyes:
             gx, gy, power = self._art_gaze(now, k)
+            gx, gy = round(gx), round(gy)            # whole pixels: stays crisp
             img = img.copy()
             ip = QPainter(img)
-            for (x0, y0, mask, patch, ring) in eyes:
-                eye = QImage(mask.size(), QImage.Format_ARGB32_Premultiplied)
-                eye.fill(Qt.transparent)
-                ep = QPainter(eye)
-                ep.drawImage(0, 0, mask)
-                ep.setCompositionMode(QPainter.CompositionMode_SourceIn)
-                ep.fillRect(eye.rect(), QColor(*ART_SCLERA))
-                ep.setCompositionMode(QPainter.CompositionMode_SourceAtop)
-                ep.drawImage(QPointF(gx, gy), patch)
-                if ring is not None:            # outline stays where it was
-                    ep.setCompositionMode(QPainter.CompositionMode_SourceOver)
-                    ep.drawImage(0, 0, ring)
-                if power:                       # all-seeing blue glow
-                    pulse = 0.45 + 0.25 * math.sin(now * 6.0)
+            for (x0, y0, eye, fill) in eyes:
+                ip.drawImage(QPointF(round(x0), round(y0)), fill)
+                if power:                           # all-seeing blue glow
+                    eye = eye.copy()
+                    gp = QPainter(eye)
+                    gp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
                     glow = QColor("#3ec8ff")
-                    glow.setAlphaF(max(0.0, min(1.0, pulse)))
-                    ep.fillRect(eye.rect(), glow)
-                ep.end()
-                ip.drawImage(x0, y0, eye)
+                    glow.setAlphaF(max(0.0, min(1.0, 0.35 + 0.2 * math.sin(now * 6.0))))
+                    gp.fillRect(eye.rect(), glow)
+                    gp.end()
+                ip.drawImage(QPointF(round(x0) + gx, round(y0) + gy), eye)
             ip.end()
         f = CAT_ART.frames[name]
         px, py = CAT_ART.place(name, flip)
