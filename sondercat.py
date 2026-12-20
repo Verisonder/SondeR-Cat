@@ -8196,8 +8196,11 @@ class CatWindow(QWidget):
         if not CAT_ART.has(name):
             name = "sit_a"
         self._art_shown = (name, flip)
-        k = self._art_k()
-        g = self.grow
+        # Render at the screen's REAL pixel size (Windows display scaling,
+        # 'big' mode included) so the art is shown 1:1 and stays sharp.
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        k = self._art_k() * self.grow * dpr      # physical px per art px
+        g = 1.0 / dpr                            # image px -> window px
         hot = self.state == OVERHEAT
         img, eyes = CAT_ART.scaled(name, k, flip, hot)
         if eyes:
@@ -8233,15 +8236,6 @@ class CatWindow(QWidget):
         anchor = f["w"] - 1 - f["cx"] if flip else f["cx"]
         cx = x + anchor * k * g                   # the pose's centre line
         bottom = y + h                            # feet on the floor line
-        sit_like = name in ("sit_a", "sit_b", "headphones", "guard",
-                            "dealer", "blaster", "type_a", "type_b",
-                            "scroll_1", "scroll_2", "scroll_3", "sleep")
-        if sit_like and self.state != DANCE:
-            # breathing: a touch taller and narrower, feet planted
-            amp = 0.02 if name == "sleep" else 0.012
-            b = math.sin(now * 2 * math.pi / 3.2)
-            h *= 1 + amp * b
-            w *= 1 - amp * 0.5 * b
         if self.mochi > 1.02:                     # mochi: sag from the paws
             h *= self.mochi
             w /= self.mochi ** 0.5
@@ -8271,6 +8265,9 @@ class CatWindow(QWidget):
                 w, h = w * fit, h * fit
                 y = bot - h
         x = cx - w * (anchor / max(1, f["w"]))
+        # land on whole screen pixels so nothing gets resampled
+        x, y = round(x * dpr) / dpr, round(y * dpr) / dpr
+        exact = abs(w - img.width() * g) < 0.01 and abs(h - img.height() * g) < 0.01
         p.save()
         tilt = 0.0
         if self.wobble > 0.5:
@@ -8284,8 +8281,12 @@ class CatWindow(QWidget):
             p.rotate(tilt)
             p.translate(-pc)
         self._draw_super_aura(p, int(x), int(y), int(w), int(h))
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawImage(QRectF(x, y, w, h), img)
+        if exact and abs(tilt) <= 0.3:
+            img.setDevicePixelRatio(dpr)
+            p.drawImage(QPointF(x, y), img)      # 1:1, crisp
+        else:
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            p.drawImage(QRectF(x, y, w, h), img)
         sx, sy = w / max(1, f["w"]), h / max(1, f["h"])
         if name.startswith("scroll_") and "strip" in f:
             self._paint_art_paper(p, now, f, flip, x, y, sx, sy)
