@@ -619,111 +619,6 @@ class WinCloser:
         self.u.SendInput(len(evs), arr, ct.sizeof(INPUT))
 
 
-class WinTouchpadScroll:
-    """Precision-touchpad scrolling never reaches the wheel hooks above
-    (Windows delivers it straight to the window under the pointer). So we
-    listen to the touchpad itself through Raw Input: two fingers moving on
-    the pad = scrolling. Calls on_scroll(amount) like the wheel hook does."""
-
-    def __init__(self, on_scroll):
-        import ctypes
-        from ctypes import wintypes as wt
-        from PySide6.QtCore import QAbstractNativeEventFilter
-        self.on_scroll = on_scroll
-        self.count = 0
-        self.ok = False
-        self._ct = ctypes
-        self._u = ctypes.WinDLL("user32", use_last_error=True)
-        self._hid = ctypes.WinDLL("hid")
-        self._prep = {}                      # device -> preparsed data buffer
-        self._contacts = 0
-        self._last_fire = 0.0
-        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
-        self._hdr = 24 if is64 else 16       # sizeof(RAWINPUTHEADER)
-
-        class RAWINPUTDEVICE(ctypes.Structure):
-            _fields_ = [("usUsagePage", wt.USHORT), ("usUsage", wt.USHORT),
-                        ("dwFlags", wt.DWORD), ("hwndTarget", wt.HWND)]
-        self._u.RegisterRawInputDevices.argtypes = [
-            ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
-        self._u.GetRawInputData.argtypes = [
-            wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
-        self._u.GetRawInputData.restype = wt.UINT
-        self._u.GetRawInputDeviceInfoW.argtypes = [
-            wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT)]
-        self._u.GetRawInputDeviceInfoW.restype = wt.UINT
-        self._hid.HidP_GetUsageValue.argtypes = [
-            ctypes.c_int, wt.USHORT, wt.USHORT, wt.USHORT,
-            ctypes.POINTER(wt.ULONG), ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
-        self._hid.HidP_GetUsageValue.restype = ctypes.c_long
-        # an invisible native window to receive the touchpad's raw input
-        self._sink = QWidget()
-        self._sink.setAttribute(Qt.WA_DontShowOnScreen, True)
-        hwnd = int(self._sink.winId())
-        dev = RAWINPUTDEVICE(0x0D, 0x05, 0x00000100, hwnd)  # touchpad, INPUTSINK
-        if not self._u.RegisterRawInputDevices(ctypes.byref(dev), 1,
-                                               ctypes.sizeof(dev)):
-            return
-        outer = self
-
-        class _Filter(QAbstractNativeEventFilter):
-            def nativeEventFilter(self, etype, message):
-                try:
-                    msg = wt.MSG.from_address(int(message))
-                    if msg.message == 0x00FF:          # WM_INPUT
-                        outer._on_input(msg.lParam)
-                except Exception:
-                    pass
-                return False, 0
-        self._filter = _Filter()
-        QApplication.instance().installNativeEventFilter(self._filter)
-        self.ok = True
-
-    def _preparsed(self, dev):
-        buf = self._prep.get(dev)
-        if buf is None:
-            ct = self._ct
-            size = ct.c_uint(0)
-            self._u.GetRawInputDeviceInfoW(dev, 0x20000005, None, ct.byref(size))
-            buf = ct.create_string_buffer(max(1, size.value))
-            self._u.GetRawInputDeviceInfoW(dev, 0x20000005, buf, ct.byref(size))
-            self._prep[dev] = buf
-        return buf
-
-    def _on_input(self, lparam):
-        ct = self._ct
-        size = ct.c_uint(0)
-        self._u.GetRawInputData(lparam, 0x10000003, None, ct.byref(size),
-                                self._hdr)
-        if not size.value:
-            return
-        buf = ct.create_string_buffer(size.value)
-        if self._u.GetRawInputData(lparam, 0x10000003, buf, ct.byref(size),
-                                   self._hdr) != size.value:
-            return
-        dtype = ct.c_uint32.from_buffer(buf, 0).value
-        if dtype != 2:                                 # RIM_TYPEHID
-            return
-        dev = ct.c_void_p.from_buffer(buf, 8).value
-        size_hid = ct.c_uint32.from_buffer(buf, self._hdr).value
-        n = ct.c_uint32.from_buffer(buf, self._hdr + 4).value
-        prep = self._preparsed(dev)
-        for i in range(max(1, n)):
-            off = self._hdr + 8 + i * size_hid
-            rep_ = ct.c_void_p(ct.addressof(buf) + off)
-            val = ct.c_ulong(0)
-            st = self._hid.HidP_GetUsageValue(0, 0x0D, 0, 0x54, ct.byref(val),
-                                              prep, rep_, size_hid)
-            if (st & 0xFFFFFFFF) == 0x00110000 and val.value:
-                self._contacts = val.value             # fingers on the pad
-        if self._contacts == 2:                        # two-finger scroll
-            now = time.time()
-            if now - self._last_fire > 0.05:
-                self._last_fire = now
-                self.count += 1
-                self.on_scroll(0.6)
-
-
 class WinScrollHook:
     """Low-level WH_MOUSE_LL wheel hook via ctypes with PROPER Win64 types
     (restype/argtypes declared — without them, pointer-sized values get
@@ -853,12 +748,7 @@ class InputWatcher:
                 self._native = WinScrollHook(self._native_scroll)
             except Exception:
                 self._native = None
-        self._touchpad = None
-        if platform.system() == "Windows":
-            try:
-                self._touchpad = WinTouchpadScroll(self._native_scroll)
-            except Exception:
-                self._touchpad = None
+        self._touchpad = None            # two-finger touchpad detection: off
         # pynput runs AS WELL — belt and braces (double counts are harmless)
         self._ms = None
         try:
