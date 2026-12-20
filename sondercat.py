@@ -288,6 +288,89 @@ def claim_single_instance():
     threading.Thread(target=_watch, daemon=True).start()
 
 
+CMD_PATH = os.path.join(os.path.expanduser("~"), ".sondercat_cmd")
+
+
+def _pid_alive(pid):
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFO
+            if not h:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259          # STILL_ACTIVE
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def _just_booted():
+    """True right after login: an autostart launch shouldn't pop Settings."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            ms = ctypes.windll.kernel32.GetTickCount64
+            ms.restype = ctypes.c_ulonglong
+            return ms() < 150000
+        with open("/proc/uptime", "r") as f:
+            return float(f.read().split()[0]) < 150
+    except Exception:
+        return False
+
+
+def ask_running_cat_for_settings():
+    """Clicking the shortcut while a cat is already running: ask THAT cat to
+    open its Settings window instead of starting a second one. Returns True
+    when the running cat answered (then this process just exits)."""
+    try:
+        with open(PID_PATH, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip() or 0)
+    except Exception:
+        return False
+    me = os.getpid()
+    if not pid or pid == me or not _pid_alive(pid):
+        return False
+    try:
+        with open(CMD_PATH, "w", encoding="utf-8") as f:
+            json.dump({"cmd": "settings", "t": time.time(), "pid": me}, f)
+    except Exception:
+        return False
+    for _ in range(30):                     # the running cat checks twice a second
+        time.sleep(0.1)
+        try:
+            with open(CMD_PATH, "r", encoding="utf-8") as f:
+                if json.load(f).get("ack"):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _flag_autostart_shortcut():
+    """Windows: make the Startup-folder shortcut pass --autostart, so a
+    login launch never pops the Settings window (only a click does)."""
+    if sys.platform != "win32":
+        return
+    lnk = os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows",
+                       "Start Menu", "Programs", "Startup", "SondeR cat.lnk")
+    if not os.path.exists(lnk):
+        return
+    ps = ("$w=New-Object -ComObject WScript.Shell;"
+          f"$s=$w.CreateShortcut('{lnk}');"
+          "if($s.Arguments -notmatch '--autostart'){"
+          "$s.Arguments=$s.Arguments+' --autostart';$s.Save()}")
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                          "-Command", ps], creationflags=0x08000000)
+    except Exception:
+        pass
+
+
 def custom_palette(body_hex):
     base = QColor(body_hex)
     return {
@@ -3142,6 +3225,18 @@ class Manager(QObject):
     def primary(self):
         return self.cats[0] if self.cats else None
 
+    # --------------------------------------------------------- settings ----
+    def open_settings(self):
+        w = getattr(self, "_settings", None)
+        if w is None:
+            w = self._settings = SettingsWindow(self)
+        else:
+            w.rebuild()
+        w.show()
+        w.setWindowState(w.windowState() & ~Qt.WindowMinimized)
+        w.raise_()
+        w.activateWindow()
+
     # ------------------------------------------------------------ art style --
     def set_art_style(self, style):
         """'new' or 'classic'. Every cat keeps its feet where they are."""
@@ -3212,8 +3307,33 @@ class Manager(QObject):
         n = self.cfg["global"].get("name", "")
         return f"{n}, {text}" if n else text
 
+    def _check_cmd(self):
+        """Another launch (a click on the shortcut) asks us to open
+        Settings: answer it so that launch can quietly exit."""
+        try:
+            mt = os.stat(CMD_PATH).st_mtime
+        except Exception:
+            return
+        if mt == getattr(self, "_cmd_seen", None):
+            return
+        self._cmd_seen = mt
+        try:
+            with open(CMD_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if (data.get("cmd") == "settings" and not data.get("ack")
+                    and data.get("pid") != os.getpid()
+                    and time.time() - float(data.get("t", 0)) < 10):
+                data["ack"] = os.getpid()
+                with open(CMD_PATH, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                self._cmd_seen = os.stat(CMD_PATH).st_mtime
+                self.open_settings()
+        except Exception:
+            pass
+
     def tick(self):
         now = time.time()
+        self._check_cmd()
 
         # keep the global input hooks alive
         self.inputs.ensure_alive()
@@ -3489,7 +3609,7 @@ class Manager(QObject):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "sondercat.py")
         try:
-            subprocess.Popen([sys.executable, script],
+            subprocess.Popen([sys.executable, script, "--restart"],
                              cwd=os.path.dirname(script))
         except Exception:
             self.say_primary("updated! restart me to finish 🐾", 8)
@@ -5294,6 +5414,215 @@ class Manager(QObject):
 
 # ------------------------------------------------------------------- cat -----
 
+# ------------------------------------------------------------ settings window
+class SettingsWindow(QWidget):
+    """Every option of the right-click menu as a normal window (opened from
+    the menu, or by clicking the SondeR cat shortcut). It is built FROM the
+    menu, so the two can never drift apart: each section is one of the
+    menu's submenus, check marks become switches, choice lists become
+    radio buttons and commands become buttons."""
+
+    QSS = """
+        QWidget#root { background: #141418; }
+        QLabel { color: #e9e9ee; }
+        QLabel#title { font-size: 20px; font-weight: 700; }
+        QLabel#sub { color: #9a9aa8; }
+        QLabel#group { color: #ffffff; font-weight: 700; font-size: 14px;
+                       padding-top: 10px; }
+        QListWidget { background: #1c1c22; color: #e9e9ee; border: none;
+                      border-radius: 10px; padding: 6px; font-size: 14px; }
+        QListWidget::item { padding: 9px 10px; border-radius: 7px; }
+        QListWidget::item:selected { background: #34343f; color: #ffffff; }
+        QScrollArea, QWidget#page { background: transparent; border: none; }
+        QCheckBox, QRadioButton { color: #e9e9ee; font-size: 13px;
+                                  spacing: 8px; padding: 3px 0; }
+        QCheckBox:disabled, QRadioButton:disabled { color: #6c6c78; }
+        QCheckBox::indicator, QRadioButton::indicator {
+            width: 14px; height: 14px; border: 2px solid #5c5c6a;
+            background: #1c1c22; }
+        QCheckBox::indicator { border-radius: 4px; }
+        QRadioButton::indicator { border-radius: 9px; }
+        QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+            background: #f0a048; border-color: #f0a048; }
+        QPushButton { background: #2a2a33; color: #f2f2f6; border: 1px solid #3a3a46;
+                      border-radius: 8px; padding: 7px 12px; text-align: left;
+                      font-size: 13px; }
+        QPushButton:hover { background: #343440; }
+        QPushButton:disabled { color: #6c6c78; background: #202027; }
+        QComboBox { background: #2a2a33; color: #f2f2f6; border: 1px solid #3a3a46;
+                    border-radius: 8px; padding: 5px 10px; }
+        QFrame#box { background: #1c1c22; border-radius: 10px; }
+    """
+
+    def __init__(self, mgr):
+        super().__init__()
+        from PySide6.QtWidgets import (QHBoxLayout, QListWidget, QScrollArea,
+                                       QLabel, QComboBox, QFrame)
+        self.mgr = mgr
+        self.setObjectName("root")
+        self.setWindowTitle(f"{APP_NAME} settings")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(self.QSS)
+        self.resize(760, 560)
+        self._menu = None
+        self._section = 0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(12)
+        head = QHBoxLayout()
+        self.pic = QLabel()
+        self.pic.setFixedSize(64, 64)
+        head.addWidget(self.pic)
+        tbox = QVBoxLayout()
+        t = QLabel(f"{APP_NAME} settings")
+        t.setObjectName("title")
+        st = QLabel(f"v{APP_VERSION} · build {APP_BUILD} · "
+                    "everything from the right-click menu, in one place")
+        st.setObjectName("sub")
+        tbox.addWidget(t)
+        tbox.addWidget(st)
+        head.addLayout(tbox, 1)
+        self.cat_pick = QComboBox()
+        self.cat_pick.currentIndexChanged.connect(lambda _i: self.rebuild())
+        head.addWidget(self.cat_pick)
+        outer.addLayout(head)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        self.nav = QListWidget()
+        self.nav.setFixedWidth(210)
+        self.nav.currentRowChanged.connect(self._show_section)
+        body.addWidget(self.nav)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        body.addWidget(self.scroll, 1)
+        outer.addLayout(body, 1)
+        self._QLabel, self._QFrame = QLabel, QFrame
+        self.rebuild()
+
+    # -- which cat these settings are for (Customization/size are per cat)
+    def _cat(self):
+        i = self.cat_pick.currentIndex()
+        cats = self.mgr.cats
+        return cats[i] if 0 <= i < len(cats) else self.mgr.primary()
+
+    def _fill_cat_pick(self):
+        self.cat_pick.blockSignals(True)
+        cur = max(0, self.cat_pick.currentIndex())
+        self.cat_pick.clear()
+        for i, c in enumerate(self.mgr.cats):
+            nm = c.ccfg.get("name") or f"Cat {i + 1}"
+            self.cat_pick.addItem(f"🐈 {nm}")
+        self.cat_pick.setCurrentIndex(min(cur, len(self.mgr.cats) - 1))
+        self.cat_pick.setVisible(len(self.mgr.cats) > 1)
+        self.cat_pick.blockSignals(False)
+
+    def _fill_pic(self, cat):
+        from PySide6.QtGui import QPixmap
+        try:
+            if cat._new_art():
+                img, _e = CAT_ART.scaled("sit_a", 60.0 / CAT_ART.sit_h)
+            else:
+                img = cat._frame_image("sit_a", False)
+            self.pic.setPixmap(QPixmap.fromImage(img).scaled(
+                64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clean(text):
+        return text.replace("&", "").strip()
+
+    def rebuild(self):
+        cat = self._cat()
+        if cat is None:
+            return
+        self._fill_cat_pick()
+        cat = self._cat()
+        self._fill_pic(cat)
+        old = self._menu
+        self._menu = cat.build_menu()
+        if old is not None:
+            old.deleteLater()
+        self._sections = []
+        general = []
+        for a in self._menu.actions():
+            if a.isSeparator():
+                continue
+            if a.menu() is not None:
+                self._sections.append((self._clean(a.text()), a.menu().actions()))
+            elif not a.text().startswith(("Quit", "Settings window")):
+                general.append(a)
+        if general:
+            self._sections.insert(0, ("General 🐾", general))
+        self.nav.blockSignals(True)
+        self.nav.clear()
+        for title, _acts in self._sections:
+            self.nav.addItem(title)
+        self.nav.blockSignals(False)
+        row = min(self._section, len(self._sections) - 1)
+        self.nav.setCurrentRow(row)
+        self._show_section(row)
+
+    def _show_section(self, row):
+        if row < 0 or row >= len(getattr(self, "_sections", [])):
+            return
+        self._section = row
+        page = QWidget()
+        page.setObjectName("page")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 0, 8, 8)
+        lay.setSpacing(4)
+        title, acts = self._sections[row]
+        hl = self._QLabel(title)
+        hl.setObjectName("title")
+        lay.addWidget(hl)
+        self._add_actions(lay, acts)
+        lay.addStretch(1)
+        self.scroll.setWidget(page)
+
+    def _fire(self, act):
+        act.trigger()
+        QTimer.singleShot(200, self.rebuild)        # show the new state
+
+    def _add_actions(self, lay, acts):
+        from PySide6.QtWidgets import QCheckBox, QRadioButton, QPushButton
+        checkable = [a for a in acts if a.isCheckable() and not a.isSeparator()
+                     and a.menu() is None]
+        on = sum(a.isChecked() for a in checkable)
+        # a pick-one list (sizes, colours, timers…) vs independent switches
+        as_radio = (len(checkable) >= 3 and on <= 1) or (len(checkable) == 2 and on == 1)
+        for a in acts:
+            if a.isSeparator():
+                lay.addSpacing(6)
+                continue
+            text = self._clean(a.text())
+            if a.menu() is not None:
+                g = self._QLabel(text)
+                g.setObjectName("group")
+                lay.addWidget(g)
+                box = self._QFrame()
+                box.setObjectName("box")
+                bl = QVBoxLayout(box)
+                bl.setContentsMargins(12, 8, 12, 8)
+                bl.setSpacing(2)
+                self._add_actions(bl, a.menu().actions())
+                lay.addWidget(box)
+                continue
+            if a.isCheckable():
+                w = QRadioButton(text) if as_radio else QCheckBox(text)
+                w.setChecked(a.isChecked())
+                w.setAutoExclusive(False)
+                w.setEnabled(a.isEnabled())
+                w.clicked.connect(lambda _c=False, act=a: self._fire(act))
+            elif not a.isEnabled():
+                w = self._QLabel(text)
+                w.setObjectName("sub")
+            else:
+                w = QPushButton(text)
+                w.clicked.connect(lambda _c=False, act=a: self._fire(act))
+            lay.addWidget(w)
+
+
 class CatWindow(QWidget):
     def __init__(self, mgr, index):
         super().__init__()
@@ -5534,7 +5863,17 @@ class CatWindow(QWidget):
         mgr = self.mgr
 
         cust = menu.addMenu("Customization 🎨")
-        fur = cust.addMenu("Fur color")
+        style = cust.addMenu("Art style ✨")
+        cur_style = ("new" if self._new_art() else "classic")
+        for label, val in (("New style", "new"), ("Classic pixel cat", "classic")):
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(cur_style == val)
+            act.triggered.connect(
+                lambda _=False, v=val: mgr.set_art_style(v))
+            style.addAction(act)
+        classic_only = "  (classic look)" if self._new_art() else ""
+        fur = cust.addMenu("Fur color" + classic_only)
         for name in sprites.PALETTES:
             if name in ("lilly", "jj", "mimi"):
                 continue                     # they live under Themes
@@ -5548,7 +5887,7 @@ class CatWindow(QWidget):
         pick.triggered.connect(self.pick_color)
         fur.addAction(pick)
 
-        pat = cust.addMenu("Pattern")
+        pat = cust.addMenu("Pattern" + classic_only)
         for name in sprites.PATTERNS:
             act = QAction(name.title(), menu)
             act.setCheckable(True)
@@ -5556,7 +5895,7 @@ class CatWindow(QWidget):
             act.triggered.connect(lambda _=False, n=name: self.set_pattern(n))
             pat.addAction(act)
 
-        eye = cust.addMenu("Eye color 👁")
+        eye = cust.addMenu("Eye color 👁" + classic_only)
         for label, hexv in (("Palette default", None),
                             ("Midnight", "#2c3138"),
                             ("Green", "#3c5240"),
@@ -5918,6 +6257,9 @@ class CatWindow(QWidget):
         uinf.setEnabled(False)
         upds.addAction(uinf)
 
+        sett = QAction("Settings window ⚙️", menu)
+        sett.triggered.connect(lambda _=False: mgr.open_settings())
+        menu.addAction(sett)
         quit_act = QAction("Quit", menu)
         quit_act.triggered.connect(QApplication.instance().quit)
         menu.addAction(quit_act)
@@ -8497,6 +8839,11 @@ class CatWindow(QWidget):
 
 
 def main():
+    args = sys.argv[1:]
+    quiet = ("--autostart" in args or "--restart" in args or _just_booted())
+    # a click on the shortcut while a cat runs: that cat opens Settings
+    if not quiet and ask_running_cat_for_settings():
+        sys.exit(0)
     claim_single_instance()      # any older cat stands down (and shuts up)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -8511,6 +8858,9 @@ def main():
                         "an X11/Xorg login gives me superpowers!", 8)
     else:
         mgr.say_primary("nyang! 🐾", 3)
+    if not quiet:                 # opened by a click: show Settings too
+        QTimer.singleShot(1200, mgr.open_settings)
+    _flag_autostart_shortcut()
     sys.exit(app.exec())
 
 
