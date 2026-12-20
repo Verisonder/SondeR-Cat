@@ -7100,15 +7100,26 @@ class CatWindow(QWidget):
             reach = 10 ** 6 if self._gravity() else 70
             dpr = self._dpr()
             best = None
+            log = [f"drop cx={cx} feet={feet} gravity={self._gravity()}"]
             for hwnd, (l, t, r, b), _xs in self._perch_targets():
+                why = ""
                 if not (l + 10 <= cx <= r - 10):
-                    continue
-                if not (feet - 40 <= t <= feet + reach):
-                    continue
-                if not self._showing_at(hwnd, cx * dpr, t * dpr + 8 * max(1, dpr)):
-                    continue                     # that bit of the top is covered
-                if best is None or t < best[1][1]:
+                    why = "not under the cat"
+                # dropped above the top, or onto the window's title-bar area
+                # (feet a little below the top edge): both land on the top
+                elif not (feet - 160 <= t <= feet + reach):
+                    why = "top too far"
+                elif not self._showing_at(hwnd, cx * dpr, t * dpr + 8 * max(1, dpr)):
+                    why = "top covered here"       # another window over it
+                elif best is None or t < best[1][1]:
                     best = (hwnd, (l, t, r, b))
+                log.append(f"  {hwnd} l={l} t={t} r={r} b={b} {why or 'ok'}")
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(
+                        __file__)), "drop_debug.log"), "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(log) + "\n")
+            except Exception:
+                pass
             if best is None:
                 return False
             hwnd, (l, t, r, b) = best
