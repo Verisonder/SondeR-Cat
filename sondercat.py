@@ -3077,7 +3077,7 @@ class CatArt:
             x1, y1 = int(math.ceil((ex + ew) * k)), int(math.ceil((e["y"] + eh) * k))
             mw, mh = max(1, x1 - x0), max(1, y1 - y0)
             m = mask.scaled(mw, mh, Qt.IgnoreAspectRatio,
-                            Qt.SmoothTransformation)
+                            Qt.FastTransformation)      # hard edge: no ghost rims
             patch = img.copy(x0, y0, mw, mh)
             pp = QPainter(patch)                  # keep only the socket
             pp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
