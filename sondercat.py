@@ -7153,12 +7153,25 @@ class CatWindow(QWidget):
         self.glide_target = QPoint(pt)
         self.glide_speed = speed
         self._grav_fall = False
-        # gravity: walking only happens floor-to-floor; any trip that starts
-        # or ends off the floor is flown with the jetpack
-        self._jet = bool(self._gravity() and not (
-            self._on_floor() and self._on_floor(pt.y(), pt)))
-        if self._jet:
-            self.glide_speed = min(speed, 650)
+        # gravity: walking only happens floor-to-floor. Going UP is flown
+        # with the jetpack; going DOWN is a drop (a little hop down falls,
+        # a long way down opens the parachute).
+        self._jet = False
+        if self._gravity() and not (self._on_floor()
+                                    and self._on_floor(pt.y(), pt)):
+            drop = pt.y() - self.y()
+            if drop > 6:
+                self._falling = True
+                if drop > 150:
+                    self._parachute = True
+                    self.glide_speed = 160
+                else:
+                    self._parachute = False
+                    self._grav_fall = True
+                    self.glide_speed = 120
+            else:
+                self._jet = True
+                self.glide_speed = min(speed, 650)
         self._sync_float()
 
     def _glide_step(self, dt):
@@ -7240,10 +7253,12 @@ class CatWindow(QWidget):
             # gravity: run along the floor under the pointer (jetpack down
             # first if it starts up high)
             dy = self._floor_y() - self.y()
-            self._jet = abs(dy) > 6
+            self._jet = False
+            self._chase_drop = dy > 6             # hops down first
         d = math.hypot(dx, dy)
         if d < 70:
             self._jet = False
+            self._chase_drop = False
             self.state = IDLE
             self.chase_cooldown = now + 4
             if self.gcfg.get("guard_mode", False):
@@ -8425,6 +8440,8 @@ class CatWindow(QWidget):
             return ("dangle_l" if CAT_ART.has("dangle_l") else "dangle"), False
         if moving and getattr(self, "_falling", False):
             return "dangle", False
+        if self.state == CHASE and getattr(self, "_chase_drop", False):
+            return "dangle", False                # dropping to the floor
         if (getattr(self, "_jet", False) and (moving or self.state == CHASE)
                 and CAT_ART.has("jet_1")):
             # jetpack flight: flames flicker; engines cut just before landing
