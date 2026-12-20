@@ -8473,6 +8473,16 @@ class CatWindow(QWidget):
         scr = (self.screen() or QGuiApplication.primaryScreen()).geometry()
         return (self.x() + self.width() // 2) > (scr.left() + scr.right()) // 2
 
+    def _art_face_in(self):
+        """Side poses (sleep, startle) are drawn facing left: on the left
+        half of the screen mirror them, so the cat faces into the screen."""
+        try:
+            scr = self.screen() or QGuiApplication.primaryScreen()
+            mid = scr.availableGeometry().center().x()
+            return self.mapToGlobal(self.cat_rect().center()).x() < mid
+        except Exception:
+            return False
+
     def _art_desk(self, moving):
         """Bongo-style desk: the cat sits at a keyboard and mouse and copies
         you. Left paw hits the keyboard (left/middle/right, from the key you
@@ -8534,7 +8544,7 @@ class CatWindow(QWidget):
             return ("jet_1", "jet_2", "jet_3", "jet_2")[int(now / 0.07) % 4], False
         if (now < self.startle_until and self.state == IDLE and not moving
                 and CAT_ART.has("startle")):
-            return "startle", self.flip           # jolted: wide eyes, mouth open
+            return "startle", self._art_face_in()  # jolted: wide eyes, mouth open
         desk = self._art_desk(moving)
         if desk:
             return desk, False
@@ -8605,9 +8615,10 @@ class CatWindow(QWidget):
         if self.state == SLEEP:
             if now < self.yawn_until:
                 return "yawn", False
+            side = self._art_face_in()             # face the middle of the screen
             if now - max(self._art_t0, self.yawn_until) < 0.45:
-                return "lie_mid", False
-            return "sleep", False
+                return "lie_mid", side
+            return "sleep", side
         if self.state == STRETCH:
             return ("stretch_mid" if age < 0.28 else "stretch"), False
         if self.state == PEEK:
