@@ -4776,6 +4776,15 @@ class Manager(QObject):
                                     r - cat.width()))
                 self._ac_job["target"] = QPoint(land_x, y)
                 self._ac_job["walk_to"] = QPoint(x, y)
+            elif kind == "app":
+                # maximized / no room on top: walk along the floor to its
+                # taskbar icon and click that instead
+                self._ac_job["target"] = QPoint(
+                    max(scr.left(), min((l + r) // 2 - cat.width() // 2,
+                                        scr.right() - cat.width())),
+                    cat._floor_y())
+                self._ac_job["taskbar"] = True
+                self._ac_find_taskbar(self._ac_job, exe, ac.title(hwnd), cat)
             if entry == "__shorts__":
                 self._shorts_verify(self._ac_job)      # fly only once sure
             return
@@ -4802,7 +4811,8 @@ class Manager(QObject):
                 if cat.perch_hwnd is not None:
                     cat._end_perch(go_home=False)
                 cat.state = IDLE
-                cat._glide_to(job["target"], speed=650)
+                cat._glide_to(job["target"],
+                              speed=220 if job.get("taskbar") else 650)
                 if job["entry"] != "__shorts__":
                     cat.say(random.choice(["not on my watch 🚫",
                                            "nope. closing that.",
