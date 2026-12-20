@@ -382,6 +382,234 @@ def custom_palette(body_hex):
 
 # --------------------------------------------------- global input watchers ---
 
+class WinCloser:
+    """Finds open windows / active browser tabs that match the block list,
+    and closes them (a window gets WM_CLOSE; a browser tab gets Ctrl+W, but
+    only after its window is really in front)."""
+    BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+                "opera.exe", "opera_gx.exe", "vivaldi.exe", "helium.exe",
+                "arc.exe", "chromium.exe", "librewolf.exe", "waterfox.exe",
+                "zen.exe", "floorp.exe", "thorium.exe"}
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as wt
+        self.ct, self.wt = ctypes, wt
+        u = self.u = ctypes.WinDLL("user32", use_last_error=True)
+        k = self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        u.EnumWindows.argtypes = [self.PROC, wt.LPARAM]
+        for f in ("IsWindowVisible", "IsIconic", "IsWindow",
+                  "SetForegroundWindow", "BringWindowToTop"):
+            getattr(u, f).argtypes = [wt.HWND]
+            getattr(u, f).restype = wt.BOOL
+        u.GetForegroundWindow.restype = wt.HWND
+        u.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        u.GetWindowThreadProcessId.restype = wt.DWORD
+        u.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        k.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k.OpenProcess.restype = wt.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [
+            wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        k.CloseHandle.argtypes = [wt.HANDLE]
+        k.GetCurrentThreadId.restype = wt.DWORD
+
+    def title(self, hwnd):
+        b = self.ct.create_unicode_buffer(512)
+        self.u.GetWindowTextW(hwnd, b, 512)
+        return b.value
+
+    def exe(self, hwnd):
+        pid = self.wt.DWORD(0)
+        self.u.GetWindowThreadProcessId(hwnd, self.ct.byref(pid))
+        if pid.value == os.getpid():
+            return None, pid.value
+        h = self.k.OpenProcess(0x1000, False, pid.value)
+        if not h:
+            return "", pid.value
+        try:
+            b = self.ct.create_unicode_buffer(520)
+            n = self.wt.DWORD(520)
+            if self.k.QueryFullProcessImageNameW(h, 0, b, self.ct.byref(n)):
+                return os.path.basename(b.value).lower(), pid.value
+            return "", pid.value
+        finally:
+            self.k.CloseHandle(h)
+
+    def match(self, entries, hwnd):
+        """('app'|'tab', entry) if this window is on the list, else None."""
+        exe, _pid = self.exe(hwnd)
+        if exe is None:
+            return None                               # one of our own
+        stem = exe[:-4] if exe.endswith(".exe") else exe
+        title = self.title(hwnd).lower()
+        for e in entries:
+            if e.endswith(".exe"):
+                if exe == e:
+                    return "app", e
+            elif e == stem:
+                return "app", e
+            elif e in title:
+                return ("tab" if exe in self.BROWSERS else "app"), e
+        return None
+
+    def find(self, entries):
+        """First visible, non-minimized top-level window on the list."""
+        found = []
+        u = self.u
+
+        def cb(hwnd, _l):
+            try:
+                if (not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd)
+                        or not self.title(hwnd)
+                        or u.GetWindowLongW(hwnd, -20) & 0x00000080):
+                    return True                       # hidden / tool window
+                m = self.match(entries, hwnd)
+                if m:
+                    found.append((int(hwnd), m[0], m[1]))
+                    return False
+            except Exception:
+                pass
+            return True
+        u.EnumWindows(self.PROC(cb), 0)
+        return found[0] if found else None
+
+    def bring_front(self, hwnd):
+        u, k = self.u, self.k
+        fg = u.GetForegroundWindow()
+        t_fg = u.GetWindowThreadProcessId(fg, None) if fg else 0
+        me = k.GetCurrentThreadId()
+        if t_fg and t_fg != me:
+            u.AttachThreadInput(me, t_fg, True)
+        u.BringWindowToTop(hwnd)
+        u.SetForegroundWindow(hwnd)
+        if t_fg and t_fg != me:
+            u.AttachThreadInput(me, t_fg, False)
+
+    def close(self, hwnd, kind):
+        u = self.u
+        if not u.IsWindow(hwnd):
+            return False
+        if kind == "app":
+            u.PostMessageW(hwnd, 0x0010, 0, 0)        # WM_CLOSE
+            return True
+        # a tab: Ctrl+W, but ONLY into that browser window
+        if int(u.GetForegroundWindow() or 0) != int(hwnd):
+            return False
+        for vk, up in ((0x11, 0), (0x57, 0), (0x57, 2), (0x11, 2)):
+            u.keybd_event(vk, 0, up, 0)
+        return True
+
+
+class WinTouchpadScroll:
+    """Precision-touchpad scrolling never reaches the wheel hooks above
+    (Windows delivers it straight to the window under the pointer). So we
+    listen to the touchpad itself through Raw Input: two fingers moving on
+    the pad = scrolling. Calls on_scroll(amount) like the wheel hook does."""
+
+    def __init__(self, on_scroll):
+        import ctypes
+        from ctypes import wintypes as wt
+        from PySide6.QtCore import QAbstractNativeEventFilter
+        self.on_scroll = on_scroll
+        self.count = 0
+        self.ok = False
+        self._ct = ctypes
+        self._u = ctypes.WinDLL("user32", use_last_error=True)
+        self._hid = ctypes.WinDLL("hid")
+        self._prep = {}                      # device -> preparsed data buffer
+        self._contacts = 0
+        self._last_fire = 0.0
+        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        self._hdr = 24 if is64 else 16       # sizeof(RAWINPUTHEADER)
+
+        class RAWINPUTDEVICE(ctypes.Structure):
+            _fields_ = [("usUsagePage", wt.USHORT), ("usUsage", wt.USHORT),
+                        ("dwFlags", wt.DWORD), ("hwndTarget", wt.HWND)]
+        self._u.RegisterRawInputDevices.argtypes = [
+            ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
+        self._u.GetRawInputData.argtypes = [
+            wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
+        self._u.GetRawInputData.restype = wt.UINT
+        self._u.GetRawInputDeviceInfoW.argtypes = [
+            wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT)]
+        self._u.GetRawInputDeviceInfoW.restype = wt.UINT
+        self._hid.HidP_GetUsageValue.argtypes = [
+            ctypes.c_int, wt.USHORT, wt.USHORT, wt.USHORT,
+            ctypes.POINTER(wt.ULONG), ctypes.c_void_p, ctypes.c_void_p, wt.ULONG]
+        self._hid.HidP_GetUsageValue.restype = ctypes.c_long
+        # an invisible native window to receive the touchpad's raw input
+        self._sink = QWidget()
+        self._sink.setAttribute(Qt.WA_DontShowOnScreen, True)
+        hwnd = int(self._sink.winId())
+        dev = RAWINPUTDEVICE(0x0D, 0x05, 0x00000100, hwnd)  # touchpad, INPUTSINK
+        if not self._u.RegisterRawInputDevices(ctypes.byref(dev), 1,
+                                               ctypes.sizeof(dev)):
+            return
+        outer = self
+
+        class _Filter(QAbstractNativeEventFilter):
+            def nativeEventFilter(self, etype, message):
+                try:
+                    msg = wt.MSG.from_address(int(message))
+                    if msg.message == 0x00FF:          # WM_INPUT
+                        outer._on_input(msg.lParam)
+                except Exception:
+                    pass
+                return False, 0
+        self._filter = _Filter()
+        QApplication.instance().installNativeEventFilter(self._filter)
+        self.ok = True
+
+    def _preparsed(self, dev):
+        buf = self._prep.get(dev)
+        if buf is None:
+            ct = self._ct
+            size = ct.c_uint(0)
+            self._u.GetRawInputDeviceInfoW(dev, 0x20000005, None, ct.byref(size))
+            buf = ct.create_string_buffer(max(1, size.value))
+            self._u.GetRawInputDeviceInfoW(dev, 0x20000005, buf, ct.byref(size))
+            self._prep[dev] = buf
+        return buf
+
+    def _on_input(self, lparam):
+        ct = self._ct
+        size = ct.c_uint(0)
+        self._u.GetRawInputData(lparam, 0x10000003, None, ct.byref(size),
+                                self._hdr)
+        if not size.value:
+            return
+        buf = ct.create_string_buffer(size.value)
+        if self._u.GetRawInputData(lparam, 0x10000003, buf, ct.byref(size),
+                                   self._hdr) != size.value:
+            return
+        dtype = ct.c_uint32.from_buffer(buf, 0).value
+        if dtype != 2:                                 # RIM_TYPEHID
+            return
+        dev = ct.c_void_p.from_buffer(buf, 8).value
+        size_hid = ct.c_uint32.from_buffer(buf, self._hdr).value
+        n = ct.c_uint32.from_buffer(buf, self._hdr + 4).value
+        prep = self._preparsed(dev)
+        for i in range(max(1, n)):
+            off = self._hdr + 8 + i * size_hid
+            rep_ = ct.c_void_p(ct.addressof(buf) + off)
+            val = ct.c_ulong(0)
+            st = self._hid.HidP_GetUsageValue(0, 0x0D, 0, 0x54, ct.byref(val),
+                                              prep, rep_, size_hid)
+            if (st & 0xFFFFFFFF) == 0x00110000 and val.value:
+                self._contacts = val.value             # fingers on the pad
+        if self._contacts == 2:                        # two-finger scroll
+            now = time.time()
+            if now - self._last_fire > 0.05:
+                self._last_fire = now
+                self.count += 1
+                self.on_scroll(0.6)
+
+
 class WinScrollHook:
     """Low-level WH_MOUSE_LL wheel hook via ctypes with PROPER Win64 types
     (restype/argtypes declared — without them, pointer-sized values get
@@ -511,6 +739,12 @@ class InputWatcher:
                 self._native = WinScrollHook(self._native_scroll)
             except Exception:
                 self._native = None
+        self._touchpad = None
+        if platform.system() == "Windows":
+            try:
+                self._touchpad = WinTouchpadScroll(self._native_scroll)
+            except Exception:
+                self._touchpad = None
         # pynput runs AS WELL — belt and braces (double counts are harmless)
         self._ms = None
         try:
@@ -3366,6 +3600,47 @@ class Manager(QObject):
         n = self.cfg["global"].get("name", "")
         return f"{n}, {text}" if n else text
 
+    def _input_debug(self):
+        """Every few seconds, note what the input watchers see (scroll,
+        clicks, keys) and what each cat is doing, in input_debug.log next to
+        the app. Small, overwritten each time — for tracking down 'the cat
+        doesn't react to X' on a real PC."""
+        now = time.time()
+        if now < getattr(self, "_dbg_next", 0):
+            return
+        self._dbg_next = now + 2.0
+        try:
+            inp = self.inputs
+            nat = getattr(inp, "_native", None)
+            lines = [time.strftime("%H:%M:%S"),
+                     f"native scroll hook: ok={getattr(nat, 'ok', None)} "
+                     f"alive={nat.alive() if nat else None} "
+                     f"events={getattr(nat, 'count', None)}",
+                     f"touchpad: ok={getattr(getattr(inp, '_touchpad', None), 'ok', None)} "
+                     f"events={getattr(getattr(inp, '_touchpad', None), 'count', None)} "
+                     f"fingers={getattr(getattr(inp, '_touchpad', None), '_contacts', None)}",
+                     f"pynput mouse: {inp.pyn_count} scroll events, "
+                     f"alive={bool(inp._ms and inp._ms.is_alive())}",
+                     f"last scroll {now - inp.last_scroll:.1f}s ago, "
+                     f"last key {now - inp.last_key:.1f}s ago, "
+                     f"last click {now - inp.last_click:.1f}s ago"]
+            for c in self.cats:
+                lines.append(f"cat {c.index}: state={c.state} "
+                             f"shown={getattr(c, '_art_shown', None)} "
+                             f"glide={c.glide_target is not None} "
+                             f"perch={c.perch_hwnd} peek={c.peeking}")
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "input_debug.log"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except Exception as e:
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(
+                        __file__)), "input_debug.log"), "w") as fh:
+                    fh.write(f"debug failed: {e!r}\n")
+            except Exception:
+                pass
+
     def _check_cmd(self):
         """Another launch (a click on the shortcut) asks us to open
         Settings: answer it so that launch can quietly exit."""
@@ -3393,6 +3668,11 @@ class Manager(QObject):
     def tick(self):
         now = time.time()
         self._check_cmd()
+        self._input_debug()
+        try:
+            self._autoclose_tick(now)
+        except Exception:
+            self._ac_job = None
 
         # keep the global input hooks alive
         self.inputs.ensure_alive()
@@ -4285,6 +4565,120 @@ class Manager(QObject):
             self.say_primary("gravity ON 🪐 (jetpack for high places)", 3)
         else:
             self.say_primary("zero-g! I can float anywhere ✨", 3)
+
+    def toggle_autoclose(self):
+        g = self.cfg["global"]
+        g["autoclose"] = not g.get("autoclose", False)
+        save_config(self.cfg)
+        if g["autoclose"] and not g.get("autoclose_list"):
+            self.edit_autoclose_list()
+        self.say_primary("block list ON 🚫 — I'll close those for you"
+                         if g["autoclose"] else "block list off", 3)
+
+    def edit_autoclose_list(self):
+        g = self.cfg["global"]
+        cur = "\n".join(g.get("autoclose_list", []))
+        txt, ok = QInputDialog.getMultiLineText(
+            None, f"{APP_NAME} — block list",
+            "One per line. An app (spotify, discord.exe) closes that app;\n"
+            "words from a tab title (youtube, reddit) close that browser tab\n"
+            "when it's the open tab. I'll fly over and swat the X 🐾", cur)
+        if not ok:
+            return
+        items = []
+        for line in txt.splitlines():
+            t = line.strip().lower()
+            if t and t not in items:
+                items.append(t)
+        g["autoclose_list"] = items
+        save_config(self.cfg)
+        self.say_primary(f"{len(items)} on my block list 🚫", 3)
+
+    def _autoclose_tick(self, now):
+        """Block list: when a listed app or tab shows up, the cat flies over,
+        swats the X and it closes."""
+        g = self.cfg["global"]
+        if (platform.system() != "Windows" or not g.get("autoclose", False)
+                or not g.get("autoclose_list")):
+            self._ac_job = None
+            return
+        cat = self.primary()
+        if cat is None:
+            return
+        if getattr(self, "_ac", None) is None:
+            try:
+                self._ac = WinCloser()
+            except Exception:
+                return
+        ac = self._ac
+        job = getattr(self, "_ac_job", None)
+        if job is None:
+            if now < getattr(self, "_ac_next", 0):
+                return
+            self._ac_next = now + 1.0
+            recent = getattr(self, "_ac_recent", {})
+            self._ac_recent = {h: t for h, t in recent.items() if now - t < 8}
+            try:
+                hit = ac.find(g["autoclose_list"])
+            except Exception:
+                hit = None
+            if not hit or hit[0] in self._ac_recent or cat.dragging:
+                return
+            hwnd, kind, entry = hit
+            raw = cat._win_rect_raw(hwnd)
+            if raw is None:
+                return
+            dpr = cat._dpr()
+            l, t, r, b = (int(v / dpr) for v in raw)
+            scr = (QGuiApplication.screenAt(QPoint(r - 20, t + 10))
+                   or cat.screen() or QGuiApplication.primaryScreen()
+                   ).availableGeometry()
+            xb = min(r, scr.right()) - 24                  # the X button
+            x = max(scr.left(), min(xb - cat.width() // 2,
+                                    scr.right() - cat.width()))
+            y = t - cat._feet_offset()                     # stand on the top
+            if t - cat._perch_headroom() < scr.top():      # no room: hover
+                y = scr.top() - (cat._feet_offset() - cat._perch_headroom())
+            if cat.perch_hwnd is not None:
+                cat._end_perch(go_home=False)
+            cat.state = IDLE
+            cat._glide_to(QPoint(x, y), speed=650)
+            cat.say(random.choice(["not on my watch 🚫", "nope. closing that.",
+                                   "blocked! 😾"]), 2.0)
+            self._ac_job = {"hwnd": hwnd, "kind": kind, "entry": entry,
+                            "t0": now, "step": "go"}
+            return
+        if now - job["t0"] > 14 or cat.dragging:
+            self._ac_job = None                            # give up
+            return
+        if job["step"] == "go":
+            if cat.glide_target is None:
+                job["step"] = "swat"
+                job["t1"] = now
+                cat.jump_until = now + 0.45                # the swat
+                cat.say("*swat* 🐾", 1.2)
+                if job["kind"] == "tab":
+                    try:
+                        ac.bring_front(job["hwnd"])
+                    except Exception:
+                        pass
+        elif job["step"] == "swat" and now - job["t1"] > 0.35:
+            ok = False
+            try:
+                m = ac.match([job["entry"]], job["hwnd"])  # still that one?
+                if m:
+                    ok = ac.close(job["hwnd"], job["kind"])
+            except Exception:
+                ok = False
+            if not ok and job["kind"] == "tab":
+                cat.say("couldn't reach that tab 😿", 2.0)
+            self._ac_recent = getattr(self, "_ac_recent", {})
+            self._ac_recent[job["hwnd"]] = now
+            job["step"] = "down"
+            job["t2"] = now
+        elif job["step"] == "down" and now - job["t2"] > 0.7:
+            self._ac_job = None
+            cat._settle_by_gravity()                       # back down
 
     def toggle_force_sleep(self):
         g = self.cfg["global"]
@@ -6173,6 +6567,14 @@ class CatWindow(QWidget):
 
         beh = menu.addMenu("Behavior")
         # --- checkable toggles first ---
+        acl = QAction("Close apps & tabs on my block list 🚫", menu)
+        acl.setCheckable(True)
+        acl.setChecked(self.gcfg.get("autoclose", False))
+        acl.triggered.connect(mgr.toggle_autoclose)
+        beh.addAction(acl)
+        acle = QAction("Edit the block list…", menu)
+        acle.triggered.connect(mgr.edit_autoclose_list)
+        beh.addAction(acle)
         grav = QAction("Gravity 🪐 (walks on the floor, jetpack up high)", menu)
         grav.setCheckable(True)
         grav.setChecked(self.gcfg.get("gravity", True))
