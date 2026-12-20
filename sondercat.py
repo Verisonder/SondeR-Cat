@@ -6987,7 +6987,8 @@ class CatWindow(QWidget):
             scr = self.screen() or QGuiApplication.primaryScreen()
             g = scr.availableGeometry()
             x = max(g.left(), min(self.x(), g.right() - self.width()))
-        self._glide_to(QPoint(x, g.bottom() - self.height() + 1))
+        # trot over to hide (it used to dash there at full speed)
+        self._glide_to(QPoint(x, g.bottom() - self.height() + 1), speed=420)
 
     def _stand_up_here(self):
         """Exit hiding by standing up at the bottom — no gliding home."""
@@ -7010,7 +7011,7 @@ class CatWindow(QWidget):
             return
         self.peeking = False
         if self._saved_pos is not None:
-            self._glide_to(self._saved_pos)
+            self._glide_to(self._saved_pos, speed=420)
             self._saved_pos = None
 
     # ------------------------------------------------------------- chasing --
