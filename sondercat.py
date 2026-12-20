@@ -599,8 +599,8 @@ class WinCloser:
         if not u.IsWindow(hwnd):
             return False
         if kind == "app":
-            u.PostMessageW(hwnd, 0x0010, 0, 0)        # WM_CLOSE
-            return True
+            # WM_CLOSE. Refused (returns 0) for apps running as admin
+            return bool(u.PostMessageW(hwnd, 0x0010, 0, 0))
         # a tab: Ctrl+W, but ONLY into that browser window
         if int(u.GetForegroundWindow() or 0) != int(hwnd):
             return False
@@ -4649,6 +4649,18 @@ class Manager(QObject):
                 return
         ac = self._ac
         job = getattr(self, "_ac_job", None)
+        chk = getattr(self, "_ac_check", None)
+        if chk and now > chk[1]:
+            self._ac_check = None
+            try:
+                still = ac.u.IsWindow(chk[0]) and ac.u.IsWindowVisible(chk[0])
+            except Exception:
+                still = False
+            if still:
+                # it refused (e.g. runs as admin, or hides to the tray):
+                # don't keep flying at it for the next 10 minutes
+                self.__dict__.setdefault("_ac_stuck", {})[chk[0]] = now
+                cat.say("it won't let me close it 😿", 2.5)
         if job is None:
             if now < getattr(self, "_ac_next", 0):
                 return
@@ -4663,7 +4675,9 @@ class Manager(QObject):
                     hit = self._shorts_hit(ac)
             except Exception:
                 hit = None
-            if not hit or hit[0] in self._ac_recent or cat.dragging:
+            stuck = getattr(self, "_ac_stuck", {})
+            if (not hit or hit[0] in self._ac_recent or cat.dragging
+                    or now - stuck.get(hit[0], -1e9) < 600):
                 return
             hwnd, kind, entry = hit
             if entry == "__shorts__":
@@ -4689,6 +4703,7 @@ class Manager(QObject):
                 x = max(scr.left(), min(hx - cat.width() // 2,
                                         scr.right() - cat.width()))
                 y = hy + 30 - cat._feet_offset()
+            cat.sleep_at = now + cat.gcfg["sleep_seconds"]   # wide awake
             self._ac_job = {"target": QPoint(x, y), "flying": False,
                             "hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
@@ -4763,6 +4778,8 @@ class Manager(QObject):
                     pass
             if now - job["t2"] > 0.7 and not job.get("fallback_at"):
                 self._ac_job = None
+                if job["kind"] == "app" and now - job["t2"] < 5:
+                    self._ac_check = (job["hwnd"], now + 1.5)  # did it close?
                 if cat.peeking:                            # never stuck up there
                     cat.peeking = False
                     cat.manual_peek = False
