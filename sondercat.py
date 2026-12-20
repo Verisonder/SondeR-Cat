@@ -6748,7 +6748,7 @@ class CatWindow(QWidget):
             # the new-style art has no recolours yet: show that instead
             for sub in (fur, pat, eye):
                 cust.removeAction(sub.menuAction())
-            soon = QAction("Fur colors, patterns & eye colors: coming soon ✨",
+            soon = QAction("Fur colors, patterns and eye colors: coming soon ✨",
                            menu)
             soon.setEnabled(False)
             cust.addAction(soon)
@@ -6794,6 +6794,11 @@ class CatWindow(QWidget):
             tsoon = QAction("Themes (Lilly, JJ, Mimi): coming soon ✨", menu)
             tsoon.setEnabled(False)
             cats.addAction(tsoon)
+        # Customization lives inside Cats (look + size are per cat anyway)
+        menu.removeAction(cust.menuAction())
+        first = cats.actions()[0] if cats.actions() else None
+        cats.insertMenu(first, cust)
+        cats.insertSeparator(first)
 
 
         remm = menu.addMenu("Focus 🎯")
