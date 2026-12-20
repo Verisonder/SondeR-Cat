@@ -4846,7 +4846,8 @@ class Manager(QObject):
                     cat.peeking = False
                     cat.manual_peek = False
                     cat.state = IDLE
-                cat._settle_by_gravity()                   # back down
+                if not cat._on_floor() and not cat.dragging:
+                    cat._parachute_to_ground(quiet=True)   # floats back down
 
     def _shorts_hit(self, ac):
         """A browser window whose open tab is a YouTube Short. The window
@@ -8578,7 +8579,7 @@ class CatWindow(QWidget):
         p.drawLine(cx + (half_cells - 1) * cell_w, yb,
                    cx + int(2.5 * s), paw_y)
 
-    def _parachute_to_ground(self):
+    def _parachute_to_ground(self, quiet=False):
         """Deploy the parachute and drift down to the floor from wherever the
         cat is (guard-post stand-down, lost perch, corner, …). If it's above
         the floor at all, it ALWAYS floats down under the canopy rather than
@@ -8589,7 +8590,10 @@ class CatWindow(QWidget):
                 self._glide_to(g, speed=160)
                 self._falling = True
                 self._parachute = True
-                self.say("\u2602\ufe0f!", 1.4)
+                self._grav_fall = False
+                self.glide_speed = 160
+                if not quiet:
+                    self.say("\u2602\ufe0f!", 1.4)
             else:
                 self._glide_to(g, speed=400)           # already on the floor
         except Exception:
