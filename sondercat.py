@@ -8200,6 +8200,8 @@ class CatWindow(QWidget):
         # 'big' mode included) so the art is shown 1:1 and stays sharp.
         dpr = max(1.0, float(self.devicePixelRatioF()))
         k = self._art_k() * self.grow * dpr      # physical px per art px
+        if 0.93 < k < 1.07:
+            k = 1.0                              # within a hair of 1:1: use the art as-is
         g = 1.0 / dpr                            # image px -> window px
         hot = self.state == OVERHEAT
         img, eyes = CAT_ART.scaled(name, k, flip, hot)
