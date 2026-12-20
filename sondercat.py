@@ -6622,6 +6622,14 @@ class CatWindow(QWidget):
         ceye = QAction("Custom…", menu)
         ceye.triggered.connect(self.pick_eye_color)
         eye.addAction(ceye)
+        if self._new_art():
+            # the new-style art has no recolours yet: show that instead
+            for sub in (fur, pat, eye):
+                cust.removeAction(sub.menuAction())
+            soon = QAction("Fur colors, patterns & eye colors: coming soon ✨",
+                           menu)
+            soon.setEnabled(False)
+            cust.addAction(soon)
 
         size = cust.addMenu("Size")
         for s in (2, 3, 4, 5, 6, 8, 10):
