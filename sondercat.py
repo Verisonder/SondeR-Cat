@@ -938,13 +938,15 @@ class InputWatcher:
             ch = getattr(key, "char", None)
             if isinstance(ch, str) and ch:
                 c = ch.lower()
+                # (the art's "left"/"right" paw frames are swapped vs. the
+                # keyboard, so left keys use the kr frame and vice versa)
                 if c in self._ZONE_L:
-                    return "kl"
-                if c in self._ZONE_R:
                     return "kr"
+                if c in self._ZONE_R:
+                    return "kl"
                 return "km"
             if getattr(key, "name", None) in self._ZONE_R_NAMES:
-                return "kr"
+                return "kl"
         except Exception:
             pass
         return "km"
