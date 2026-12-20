@@ -3024,7 +3024,7 @@ ART_SCLERA = (252, 243, 222)       # shows where the iris slides away
 ART_EYE_MAX = (7.0, 5.0)           # how far a pupil may move (art px, sitting scale)
 # poses whose eyes are the round front-facing kind: they get the eye-white +
 # moving-pupil kit; every other pose keeps its eyes exactly as drawn
-ART_KIT_POSES = {"sit_a", "sit_b", "type_a", "type_b", "headphones", "dealer",
+ART_KIT_POSES = {"sit_a", "sit_b", "peek", "type_a", "type_b", "headphones", "dealer",
                  "guard", "blaster", "scroll_1", "scroll_2", "scroll_3",
                  "stretch_mid"}
 
@@ -8673,7 +8673,10 @@ class CatWindow(QWidget):
             ty = 0.3
         else:
             cur = QCursor.pos()
-            c = self.mapToGlobal(self.cat_rect().center())
+            try:                                   # look from the head, not
+                c = self.mapToGlobal(self._art_head_rect().center())  # the body
+            except Exception:
+                c = self.mapToGlobal(self.cat_rect().center())
             ang = math.atan2(cur.y() - c.y(), cur.x() - c.x())
             f = min(1.0, self._dist_to_cursor(cur) / 260.0)
             tx, ty = math.cos(ang) * f, math.sin(ang) * f
