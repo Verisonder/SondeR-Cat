@@ -8619,7 +8619,12 @@ class CatWindow(QWidget):
         if self.state == SLEEP:
             if now < self.yawn_until:
                 return "yawn", False
-            side = self._art_face_in()             # face the middle of the screen
+            # face the middle of the screen, decided once when it lies down:
+            # carrying it along on a window must not flip it in its sleep
+            if getattr(self, "_sleep_side_t0", None) != self._art_t0:
+                self._sleep_side_t0 = self._art_t0
+                self._sleep_side = self._art_face_in()
+            side = self._sleep_side
             if now - max(self._art_t0, self.yawn_until) < 0.45:
                 return "lie_mid", side
             return "sleep", side
