@@ -499,6 +499,40 @@ class WinCloser:
         u.EnumWindows(self.PROC(cb), 0)
         return found[0] if found else None
 
+    def open_things(self):
+        """What's open right now, for the block-list picker:
+        [(label, entry)] — apps by exe name, browser windows by site."""
+        seen, out = set(), []
+        u = self.u
+
+        def cb(hwnd, _l):
+            try:
+                if (not u.IsWindowVisible(hwnd) or not self.title(hwnd)
+                        or u.GetWindowLongW(hwnd, -20) & 0x00000080):
+                    return True
+                exe, _p = self.exe(hwnd)
+                if not exe or exe in ("explorer.exe", "textinputhost.exe",
+                                      "applicationframehost.exe",
+                                      "systemsettings.exe"):
+                    return True
+                title = self.title(hwnd)
+                stem = exe[:-4] if exe.endswith(".exe") else exe
+                if exe in self.BROWSERS:
+                    parts = [p.strip() for p in title.split(" - ")]
+                    site = parts[-2] if len(parts) >= 3 else parts[0]
+                    site = re.sub(r"^\(\d+\)\s*", "", site)
+                    if site and site.lower() not in seen:
+                        seen.add(site.lower())
+                        out.append((f"🌐 tab: {site}", site.lower()))
+                elif stem not in seen:
+                    seen.add(stem)
+                    out.append((f"🪟 app: {stem}  ({title[:40]})", stem))
+            except Exception:
+                pass
+            return True
+        u.EnumWindows(self.PROC(cb), 0)
+        return out
+
     def youtube_windows(self):
         """(hwnd, title) of visible browser windows showing YouTube."""
         out = []
@@ -4589,19 +4623,9 @@ class Manager(QObject):
 
     def edit_autoclose_list(self):
         g = self.cfg["global"]
-        cur = "\n".join(g.get("autoclose_list", []))
-        txt, ok = QInputDialog.getMultiLineText(
-            None, f"{APP_NAME} — block list",
-            "One per line. An app (spotify, discord.exe) closes that app;\n"
-            "words from a tab title (youtube, reddit) close that browser tab\n"
-            "when it's the open tab. I'll fly over and swat the X 🐾", cur)
-        if not ok:
+        items = _block_list_dialog(self)
+        if items is None:
             return
-        items = []
-        for line in txt.splitlines():
-            t = line.strip().lower()
-            if t and t not in items:
-                items.append(t)
         g["autoclose_list"] = items
         save_config(self.cfg)
         self.say_primary(f"{len(items)} on my block list 🚫", 3)
@@ -6003,6 +6027,104 @@ class Manager(QObject):
 # ------------------------------------------------------------------- cat -----
 
 # ------------------------------------------------------------ settings window
+def _block_list_dialog(mgr):
+    """Block-list picker: pick from what's open now or popular sites, or
+    type your own; remove with one click."""
+    from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QListWidget,
+                                   QListWidgetItem, QPushButton, QLineEdit)
+    g = mgr.cfg["global"]
+    items = list(g.get("autoclose_list", []))
+    d = QDialog()
+    d.setWindowTitle(f"{APP_NAME} — block list")
+    d.setStyleSheet(SettingsWindow.QSS + """
+        QDialog { background: #141418; }
+        QLineEdit { background: #1c1c22; color: #f2f2f6; border: 1px solid #3a3a46;
+                    border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+        QPushButton#chip { padding: 5px 10px; border-radius: 12px; }""")
+    d.resize(720, 520)
+    outer = QVBoxLayout(d)
+    head = QLabel("Pick what the cat should close. It flies over and swats it 🐾")
+    head.setObjectName("sub")
+    outer.addWidget(head)
+    cols = QHBoxLayout()
+    outer.addLayout(cols, 1)
+    left = QVBoxLayout(); right = QVBoxLayout()
+    cols.addLayout(left, 1); cols.addLayout(right, 1)
+
+    l1 = QLabel("Open right now"); l1.setObjectName("group"); left.addWidget(l1)
+    open_list = QListWidget(); left.addWidget(open_list, 1)
+    refresh = QPushButton("↻ Refresh"); left.addWidget(refresh)
+    l2 = QLabel("Popular sites"); l2.setObjectName("group"); left.addWidget(l2)
+    chips = QHBoxLayout(); chips2 = QHBoxLayout()
+    left.addLayout(chips); left.addLayout(chips2)
+
+    l3 = QLabel("Blocked"); l3.setObjectName("group"); right.addWidget(l3)
+    blk = QListWidget(); right.addWidget(blk, 1)
+    rm = QPushButton("Remove selected"); right.addWidget(rm)
+    row = QHBoxLayout(); right.addLayout(row)
+    edit = QLineEdit(); edit.setPlaceholderText("or type: an app name, or words from a tab title")
+    add = QPushButton("Add"); row.addWidget(edit, 1); row.addWidget(add)
+
+    def show_blocked():
+        blk.clear()
+        for e in items:
+            blk.addItem(e)
+
+    def add_entry(e):
+        e = (e or "").strip().lower()
+        if e and e not in items:
+            items.append(e)
+            show_blocked()
+
+    def fill_open():
+        open_list.clear()
+        things = []
+        try:
+            if platform.system() == "Windows":
+                if getattr(mgr, "_ac", None) is None:
+                    mgr._ac = WinCloser()
+                things = mgr._ac.open_things()
+        except Exception:
+            things = []
+        if not things:
+            it = QListWidgetItem("(nothing found — type it on the right)")
+            it.setFlags(Qt.NoItemFlags)
+            open_list.addItem(it)
+        for label, entry in things:
+            it = QListWidgetItem(label + "   ＋")
+            it.setData(Qt.UserRole, entry)
+            open_list.addItem(it)
+
+    for i, site in enumerate(("YouTube", "Instagram", "TikTok", "Reddit",
+                              "X", "Facebook", "Netflix", "Twitch")):
+        b = QPushButton(site); b.setObjectName("chip")
+        b.clicked.connect(lambda _c=False, s_=site: add_entry(
+            "x.com" if s_ == "X" else s_))
+        (chips if i < 4 else chips2).addWidget(b)
+    open_list.itemClicked.connect(
+        lambda it: add_entry(it.data(Qt.UserRole)))
+    refresh.clicked.connect(fill_open)
+    add.clicked.connect(lambda: (add_entry(edit.text()), edit.clear()))
+    edit.returnPressed.connect(lambda: (add_entry(edit.text()), edit.clear()))
+
+    def remove_sel():
+        for it in blk.selectedItems():
+            if it.text() in items:
+                items.remove(it.text())
+        show_blocked()
+    rm.clicked.connect(remove_sel)
+    blk.itemDoubleClicked.connect(lambda it: (items.remove(it.text()), show_blocked()))
+
+    btns = QHBoxLayout(); btns.addStretch(1)
+    ok = QPushButton("Save"); cancel = QPushButton("Cancel")
+    btns.addWidget(cancel); btns.addWidget(ok); outer.addLayout(btns)
+    ok.clicked.connect(d.accept); cancel.clicked.connect(d.reject)
+    fill_open(); show_blocked()
+    if d.exec():
+        return items
+    return None
+
+
 class SettingsWindow(QWidget):
     """Every option of the right-click menu as a normal window (opened from
     the menu, or by clicking the SondeR cat shortcut). It is built FROM the
