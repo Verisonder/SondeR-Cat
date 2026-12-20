@@ -582,6 +582,60 @@ class WinCloser:
         except Exception:
             return ""
 
+    @staticmethod
+    def taskbar_buttons():
+        """[(name, x, y, w, h)] of the taskbar's app buttons, in physical
+        pixels, read through UI Automation (hidden PowerShell, ~1 s)."""
+        ps = ("Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;"
+              "$A=[System.Windows.Automation.AutomationElement];"
+              "$cn=New-Object System.Windows.Automation.PropertyCondition("
+              "$A::ClassNameProperty,'Shell_TrayWnd');"
+              "$tb=$A::RootElement.FindFirst("
+              "[System.Windows.Automation.TreeScope]::Children,$cn);"
+              "if($tb){$bc=New-Object System.Windows.Automation.PropertyCondition("
+              "$A::ControlTypeProperty,"
+              "[System.Windows.Automation.ControlType]::Button);"
+              "foreach($b in $tb.FindAll("
+              "[System.Windows.Automation.TreeScope]::Descendants,$bc)){"
+              "$r=$b.Current.BoundingRectangle;"
+              "'{0}|{1}|{2}|{3}|{4}' -f $b.Current.Name,[int]$r.X,[int]$r.Y,"
+              "[int]$r.Width,[int]$r.Height}}")
+        out = []
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                "-ExecutionPolicy", "Bypass", "-Command", ps],
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=0x08000000)
+            for line in (r.stdout or "").splitlines():
+                parts = line.rsplit("|", 4)
+                if len(parts) == 5:
+                    try:
+                        out.append((parts[0], *[int(v) for v in parts[1:]]))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+        return out
+
+    NEVER_KILL = {"explorer.exe", "dwm.exe", "csrss.exe", "winlogon.exe",
+                  "svchost.exe", "lsass.exe", "services.exe", "python.exe",
+                  "pythonw.exe", "sondercat.exe", "taskmgr.exe",
+                  "searchhost.exe", "startmenuexperiencehost.exe",
+                  "shellexperiencehost.exe", "sihost.exe", "ctfmon.exe"}
+
+    @classmethod
+    def kill_exe(cls, exe):
+        """Shut the whole app down (every process of that .exe)."""
+        if not exe or exe.lower() in cls.NEVER_KILL:
+            return False
+        try:
+            r = subprocess.run(["taskkill", "/F", "/T", "/IM", exe],
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=0x08000000)
+            return r.returncode == 0
+        except Exception:
+            return False
+
     def bring_front(self, hwnd):
         u, k = self.u, self.k
         fg = u.GetForegroundWindow()
@@ -4707,6 +4761,16 @@ class Manager(QObject):
             self._ac_job = {"target": QPoint(x, y), "flying": False,
                             "hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
+            if kind == "app":
+                # apps: walk along the floor to the app's taskbar button and
+                # punch it — the app shuts down
+                exe, _pid = ac.exe(hwnd)
+                self._ac_job["exe"] = exe
+                self._ac_job["target"] = QPoint(
+                    max(scr.left(), min((l + r) // 2 - cat.width() // 2,
+                                        scr.right() - cat.width())),
+                    cat._floor_y())
+                self._ac_find_taskbar(self._ac_job, exe, ac.title(hwnd), cat)
             if entry == "__shorts__":
                 self._shorts_verify(self._ac_job)      # fly only once sure
             return
@@ -4723,6 +4787,13 @@ class Manager(QObject):
                 return                                     # still checking
             if not job["flying"]:
                 job["flying"] = True
+                if job.get("tbx") is not None:           # under its button
+                    scr = (cat.screen() or QGuiApplication.primaryScreen()
+                           ).availableGeometry()
+                    job["target"] = QPoint(
+                        max(scr.left(), min(job["tbx"] - cat.width() // 2,
+                                            scr.right() - cat.width())),
+                        cat._floor_y())
                 if cat.perch_hwnd is not None:
                     cat._end_perch(go_home=False)
                 cat.state = IDLE
@@ -4735,8 +4806,8 @@ class Manager(QObject):
             if cat.glide_target is None:
                 job["step"] = "swat"
                 job["t1"] = now
-                cat.jump_until = now + 0.45                # the swat
-                cat.say("*swat* 🐾", 1.2)
+                cat.jump_until = now + 0.45                # the swat / punch
+                cat.say("*punch* 👊" if job["kind"] == "app" else "*swat* 🐾", 1.2)
                 if job["kind"] in ("tab", "home"):
                     try:
                         ac.bring_front(job["hwnd"])
@@ -4749,7 +4820,13 @@ class Manager(QObject):
                     m = ac.title(job["hwnd"]) == job["title"]
                 else:
                     m = ac.match([job["entry"]], job["hwnd"])  # still that one?
-                if m and job["kind"] == "home":
+                if (m and job["kind"] == "app" and job.get("exe")
+                        and job["exe"].lower() not in WinCloser.NEVER_KILL):
+                    import threading                      # shut it down
+                    threading.Thread(target=WinCloser.kill_exe,
+                                     args=(job["exe"],), daemon=True).start()
+                    ok = True
+                elif m and job["kind"] == "home":
                     ok = ac.close(job["hwnd"], "home_click")
                     job["fallback_at"] = now + 1.5
                 elif m:
@@ -4816,6 +4893,28 @@ class Manager(QObject):
                     self._shorts_dbg = f"{k[1][:60]!r} -> {url[:90]!r}"
                 threading.Thread(target=look, daemon=True).start()
         return None
+
+    def _ac_find_taskbar(self, job, exe, title, cat):
+        """In the background: where is this app's taskbar button?"""
+        import threading
+        job["verify"] = None
+        stem = (exe or "")[:-4].lower() if (exe or "").endswith(".exe") else (exe or "").lower()
+        words = [w for w in re.split(r"[^a-z0-9]+", title.lower()) if len(w) > 2]
+
+        def look():
+            best = None
+            for name, x, y, w, h in WinCloser.taskbar_buttons():
+                n = name.lower()
+                if stem and stem in n.replace(" ", ""):
+                    best = (x, y, w, h)
+                    break
+                if best is None and any(wd in n for wd in words[:3]):
+                    best = (x, y, w, h)
+            if best:
+                dpr = cat._dpr()
+                job["tbx"] = int((best[0] + best[2] / 2) / dpr)
+            job["verify"] = True
+        threading.Thread(target=look, daemon=True).start()
 
     def _shorts_verify(self, job):
         """Read the address once more right before acting on a Short."""
