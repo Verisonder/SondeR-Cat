@@ -201,7 +201,7 @@ GLOBAL_DEFAULTS = {"stretch_minutes": 50, "sleep_seconds": 180,
                    "feed_last": 0, "bowl_pos": None, "bowl_hide_apps": False,
                    "guard_mode": False, "guard_timer_min": 0,
                    "hide_mode": False,
-                   "art_style": "new", "gravity": True}
+                   "art_style": "new", "gravity": True, "no_shorts": True}
 
 (IDLE, KNEAD, SLEEP, CHASE, DRAG, STRETCH,
  OVERHEAT, SCROLLPLAY, PEEK, THINK, DANCE) = range(11)
@@ -477,6 +477,49 @@ class WinCloser:
             return True
         u.EnumWindows(self.PROC(cb), 0)
         return found[0] if found else None
+
+    def youtube_windows(self):
+        """(hwnd, title) of visible browser windows showing YouTube."""
+        out = []
+        u = self.u
+
+        def cb(hwnd, _l):
+            try:
+                if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+                    return True
+                t = self.title(hwnd)
+                if "youtube" in t.lower():
+                    exe, _p = self.exe(hwnd)
+                    if exe in self.BROWSERS:
+                        out.append((int(hwnd), t))
+            except Exception:
+                pass
+            return True
+        u.EnumWindows(self.PROC(cb), 0)
+        return out
+
+    @staticmethod
+    def browser_url(hwnd):
+        """The address bar of a browser window, read through Windows UI
+        Automation (a hidden PowerShell, ~1 s). '' if it can't be read."""
+        ps = ("Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;"
+              "$A=[System.Windows.Automation.AutomationElement];"
+              f"$e=$A::FromHandle([IntPtr]{int(hwnd)});"
+              "$c=New-Object System.Windows.Automation.PropertyCondition("
+              "$A::ControlTypeProperty,"
+              "[System.Windows.Automation.ControlType]::Edit);"
+              "$d=$e.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c);"
+              "if($d){$p=$null;if($d.TryGetCurrentPattern("
+              "[System.Windows.Automation.ValuePattern]::Pattern,[ref]$p)){"
+              "$p.Current.Value}}")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                "-ExecutionPolicy", "Bypass", "-Command", ps],
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=0x08000000)   # no console window
+            return (r.stdout or "").strip()
+        except Exception:
+            return ""
 
     def bring_front(self, hwnd):
         u, k = self.u, self.k
@@ -4598,8 +4641,9 @@ class Manager(QObject):
         """Block list: when a listed app or tab shows up, the cat flies over,
         swats the X and it closes."""
         g = self.cfg["global"]
-        if (platform.system() != "Windows" or not g.get("autoclose", False)
-                or not g.get("autoclose_list")):
+        want_list = g.get("autoclose", False) and g.get("autoclose_list")
+        if platform.system() != "Windows" or not (
+                want_list or g.get("no_shorts", True)):
             self._ac_job = None
             return
         cat = self.primary()
@@ -4618,8 +4662,12 @@ class Manager(QObject):
             self._ac_next = now + 1.0
             recent = getattr(self, "_ac_recent", {})
             self._ac_recent = {h: t for h, t in recent.items() if now - t < 8}
+            hit = None
             try:
-                hit = ac.find(g["autoclose_list"])
+                if g.get("autoclose", False) and g.get("autoclose_list"):
+                    hit = ac.find(g["autoclose_list"])
+                if not hit and g.get("no_shorts", True):
+                    hit = self._shorts_hit(ac)
             except Exception:
                 hit = None
             if not hit or hit[0] in self._ac_recent or cat.dragging:
@@ -4646,7 +4694,10 @@ class Manager(QObject):
             cat.say(random.choice(["not on my watch 🚫", "nope. closing that.",
                                    "blocked! 😾"]), 2.0)
             self._ac_job = {"hwnd": hwnd, "kind": kind, "entry": entry,
-                            "t0": now, "step": "go"}
+                            "t0": now, "step": "go", "title": ac.title(hwnd)}
+            if entry == "__shorts__":
+                cat.say(random.choice(["no Shorts! 📵", "doomscroll denied 😾",
+                                       "Shorts? not today."]), 2.0)
             return
         if now - job["t0"] > 14 or cat.dragging:
             self._ac_job = None                            # give up
@@ -4665,7 +4716,10 @@ class Manager(QObject):
         elif job["step"] == "swat" and now - job["t1"] > 0.35:
             ok = False
             try:
-                m = ac.match([job["entry"]], job["hwnd"])  # still that one?
+                if job["entry"] == "__shorts__":            # still that Short?
+                    m = ac.title(job["hwnd"]) == job["title"]
+                else:
+                    m = ac.match([job["entry"]], job["hwnd"])  # still that one?
                 if m:
                     ok = ac.close(job["hwnd"], job["kind"])
             except Exception:
@@ -4679,6 +4733,39 @@ class Manager(QObject):
         elif job["step"] == "down" and now - job["t2"] > 0.7:
             self._ac_job = None
             cat._settle_by_gravity()                       # back down
+
+    def _shorts_hit(self, ac):
+        """A browser window whose open tab is a YouTube Short. The window
+        title doesn't say, so each new YouTube title gets its address read
+        once, in the background (results cached by window + title)."""
+        import threading
+        cache = self.__dict__.setdefault("_shorts_seen", {})
+        for hwnd, title in ac.youtube_windows():
+            key = (hwnd, title)
+            v = cache.get(key)
+            if v is True:
+                return hwnd, "tab", "__shorts__"
+            if v is None:
+                cache[key] = "busy"
+                if len(cache) > 300:
+                    cache.clear()
+                    cache[key] = "busy"
+                if "#shorts" in title.lower():
+                    cache[key] = True
+                    return hwnd, "tab", "__shorts__"
+
+                def look(k=key, h=hwnd):
+                    url = WinCloser.browser_url(h).lower()
+                    cache[k] = ("/shorts/" in url)
+                threading.Thread(target=look, daemon=True).start()
+        return None
+
+    def toggle_no_shorts(self):
+        g = self.cfg["global"]
+        g["no_shorts"] = not g.get("no_shorts", True)
+        save_config(self.cfg)
+        self.say_primary("no YouTube Shorts 📵 — I'll close them"
+                         if g["no_shorts"] else "Shorts allowed… for now", 3)
 
     def toggle_force_sleep(self):
         g = self.cfg["global"]
@@ -6575,6 +6662,11 @@ class CatWindow(QWidget):
         acle = QAction("Edit the block list…", menu)
         acle.triggered.connect(mgr.edit_autoclose_list)
         beh.addAction(acle)
+        nsh = QAction("No YouTube Shorts 📵", menu)
+        nsh.setCheckable(True)
+        nsh.setChecked(self.gcfg.get("no_shorts", True))
+        nsh.triggered.connect(mgr.toggle_no_shorts)
+        beh.addAction(nsh)
         grav = QAction("Gravity 🪐 (walks on the floor, jetpack up high)", menu)
         grav.setCheckable(True)
         grav.setChecked(self.gcfg.get("gravity", True))
