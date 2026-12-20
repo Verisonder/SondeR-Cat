@@ -8124,8 +8124,10 @@ class CatWindow(QWidget):
         moving = self.glide_target is not None and self.state != DRAG
         if moving and getattr(self, "_parachute", False):
             return "parachute", False
-        if self.state == DRAG or self.dragging or (
-                moving and getattr(self, "_falling", False)):
+        if self.state == DRAG or self.dragging:
+            # picked up: held by the scruff, curled up
+            return ("dangle_l" if CAT_ART.has("dangle_l") else "dangle"), False
+        if moving and getattr(self, "_falling", False):
             return "dangle", False
         # Direction of travel from the window's ACTUAL motion (works for every
         # kind of movement: glides, chasing the cursor, perch trips). Mostly
@@ -8318,7 +8320,8 @@ class CatWindow(QWidget):
         w, h = img.width() * g, img.height() * g
         x = r.left() + px * k * g
         y = r.top() + py * k * g
-        hanging = name == "dangle" and (self.dragging or self.state == DRAG)
+        hanging = (name in ("dangle", "dangle_l")
+                   and (self.dragging or self.state == DRAG))
         if hanging:
             y = r.top() + 6 * k * g               # hang from the raised paws
         anchor = f["w"] - 1 - f["cx"] if flip else f["cx"]
