@@ -4711,10 +4711,16 @@ class Manager(QObject):
             except Exception:
                 still = False
             if still:
-                # it refused (e.g. runs as admin, or hides to the tray):
-                # don't keep flying at it for the next 10 minutes
+                # the X didn't close it (hides to the tray, or runs as admin):
+                # shut the app down instead, and don't keep flying at it
                 self.__dict__.setdefault("_ac_stuck", {})[chk[0]] = now
-                cat.say("it won't let me close it 😿", 2.5)
+                exe = chk[2] if len(chk) > 2 else None
+                if exe and exe.lower() not in WinCloser.NEVER_KILL:
+                    import threading
+                    threading.Thread(target=WinCloser.kill_exe, args=(exe,),
+                                     daemon=True).start()
+                else:
+                    cat.say("it won't let me close it 😿", 2.5)
         if job is None:
             if now < getattr(self, "_ac_next", 0):
                 return
@@ -4761,16 +4767,15 @@ class Manager(QObject):
             self._ac_job = {"target": QPoint(x, y), "flying": False,
                             "hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
-            if kind == "app":
-                # apps: walk along the floor to the app's taskbar button and
-                # punch it — the app shuts down
-                exe, _pid = ac.exe(hwnd)
-                self._ac_job["exe"] = exe
-                self._ac_job["target"] = QPoint(
-                    max(scr.left(), min((l + r) // 2 - cat.width() // 2,
-                                        scr.right() - cat.width())),
-                    cat._floor_y())
-                self._ac_find_taskbar(self._ac_job, exe, ac.title(hwnd), cat)
+            exe, _pid = ac.exe(hwnd)
+            self._ac_job["exe"] = exe
+            if kind in ("app", "tab") and t - cat._perch_headroom() >= scr.top():
+                # room above it: land on the top edge, then walk slowly
+                # along it to the X
+                land_x = max(l, min((l + r) // 2 - cat.width() // 2,
+                                    r - cat.width()))
+                self._ac_job["target"] = QPoint(land_x, y)
+                self._ac_job["walk_to"] = QPoint(x, y)
             if entry == "__shorts__":
                 self._shorts_verify(self._ac_job)      # fly only once sure
             return
@@ -4803,11 +4808,18 @@ class Manager(QObject):
                                            "nope. closing that.",
                                            "blocked! 😾"]), 2.0)
                 return
+            if cat.glide_target is None and job.get("walk_to") is not None:
+                wt_ = job.pop("walk_to")                   # stroll to the X
+                if abs(wt_.x() - cat.x()) > 8:
+                    cat._glide_to(wt_, speed=110)
+                    cat._jet = False                       # walking, not flying
+                    cat._falling = cat._parachute = cat._grav_fall = False
+                    return
             if cat.glide_target is None:
                 job["step"] = "swat"
                 job["t1"] = now
                 cat.jump_until = now + 0.45                # the swat / punch
-                cat.say("*punch* 👊" if job["kind"] == "app" else "*swat* 🐾", 1.2)
+                cat.say("*click* 🐾", 1.2)
                 if job["kind"] in ("tab", "home"):
                     try:
                         ac.bring_front(job["hwnd"])
@@ -4820,13 +4832,7 @@ class Manager(QObject):
                     m = ac.title(job["hwnd"]) == job["title"]
                 else:
                     m = ac.match([job["entry"]], job["hwnd"])  # still that one?
-                if (m and job["kind"] == "app" and job.get("exe")
-                        and job["exe"].lower() not in WinCloser.NEVER_KILL):
-                    import threading                      # shut it down
-                    threading.Thread(target=WinCloser.kill_exe,
-                                     args=(job["exe"],), daemon=True).start()
-                    ok = True
-                elif m and job["kind"] == "home":
+                if m and job["kind"] == "home":
                     ok = ac.close(job["hwnd"], "home_click")
                     job["fallback_at"] = now + 1.5
                 elif m:
@@ -4856,7 +4862,8 @@ class Manager(QObject):
             if now - job["t2"] > 0.7 and not job.get("fallback_at"):
                 self._ac_job = None
                 if job["kind"] == "app" and now - job["t2"] < 5:
-                    self._ac_check = (job["hwnd"], now + 1.5)  # did it close?
+                    self._ac_check = (job["hwnd"], now + 1.5,  # did it close?
+                                      job.get("exe"))
                 if cat.peeking:                            # never stuck up there
                     cat.peeking = False
                     cat.manual_peek = False
