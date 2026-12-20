@@ -3253,6 +3253,7 @@ class Manager(QObject):
             c.move(cx - c.width() // 2, fy - c._feet_offset())
             c._sync_float()
             c.update()
+        self._make_tray()
 
     def _heal_art(self):
         """Download assets/cat/cat.png + cat.json when they're missing (an
@@ -3813,6 +3814,16 @@ class Manager(QObject):
             icon = QIcon(QPixmap.fromImage(sprites.render_icon(
                 p.palette() if p else sprites.PALETTES["orange tabby"],
                 p.ccfg["pattern"] if p else "tabby", 4)))
+            if p is not None and p._new_art():
+                # new style: the cat's face, cropped from the sitting pose
+                full = CAT_ART.full("sit_a")
+                f = CAT_ART.frames["sit_a"]
+                top = f.get("top", 0)
+                side = int((f["gy"] - top) * 0.62)
+                cx = int(f["cx"])
+                face = full.copy(max(0, cx - side // 2), top, side, side)
+                icon = QIcon(QPixmap.fromImage(face.scaled(
+                    64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
             if self.tray is None:
                 self.tray = QSystemTrayIcon(icon)
                 self.tray.show()
