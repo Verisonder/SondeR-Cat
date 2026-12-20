@@ -3065,25 +3065,38 @@ class CatArt:
             rows = e["rows"]
             ew, eh = len(rows[0]), len(rows)
             ex = (f["w"] - e["x"] - ew) if flip else e["x"]
-            mask = QImage(ew, eh, QImage.Format_ARGB32_Premultiplied)
-            mask.fill(Qt.transparent)
-            for yy, row in enumerate(rows):
-                if flip:
-                    row = row[::-1]
-                for xx, c in enumerate(row):
-                    if c == "1":
-                        mask.setPixel(xx, yy, 0xFFFFFFFF)
+            def _mk(rr):
+                im = QImage(ew, eh, QImage.Format_ARGB32_Premultiplied)
+                im.fill(Qt.transparent)
+                for yy, row in enumerate(rr):
+                    if flip:
+                        row = row[::-1]
+                    for xx, c in enumerate(row):
+                        if c == "1":
+                            im.setPixel(xx, yy, 0xFFFFFFFF)
+                return im
+            mask = _mk(rows)
+            ring_src = _mk(e["ring"]) if e.get("ring") else None
             x0, y0 = int(ex * k), int(e["y"] * k)
             x1, y1 = int(math.ceil((ex + ew) * k)), int(math.ceil((e["y"] + eh) * k))
             mw, mh = max(1, x1 - x0), max(1, y1 - y0)
             m = mask.scaled(mw, mh, Qt.IgnoreAspectRatio,
                             Qt.FastTransformation)      # hard edge: no ghost rims
             patch = img.copy(x0, y0, mw, mh)
+            ring = None
+            if ring_src is not None:              # the eye outline, kept still
+                rm = ring_src.scaled(mw, mh, Qt.IgnoreAspectRatio,
+                                     Qt.FastTransformation)
+                ring = img.copy(x0, y0, mw, mh)
+                rp = QPainter(ring)
+                rp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+                rp.drawImage(0, 0, rm)
+                rp.end()
             pp = QPainter(patch)                  # keep only the socket
             pp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
             pp.drawImage(0, 0, m)
             pp.end()
-            eyes.append((x0, y0, m, patch))
+            eyes.append((x0, y0, m, patch, ring))
         hit = (img, eyes)
         self._scaled[key] = hit
         return hit
@@ -8262,7 +8275,7 @@ class CatWindow(QWidget):
             gx, gy, power = self._art_gaze(now, k)
             img = img.copy()
             ip = QPainter(img)
-            for (x0, y0, mask, patch) in eyes:
+            for (x0, y0, mask, patch, ring) in eyes:
                 eye = QImage(mask.size(), QImage.Format_ARGB32_Premultiplied)
                 eye.fill(Qt.transparent)
                 ep = QPainter(eye)
@@ -8271,6 +8284,9 @@ class CatWindow(QWidget):
                 ep.fillRect(eye.rect(), QColor(*ART_SCLERA))
                 ep.setCompositionMode(QPainter.CompositionMode_SourceAtop)
                 ep.drawImage(QPointF(gx, gy), patch)
+                if ring is not None:            # outline stays where it was
+                    ep.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                    ep.drawImage(0, 0, ring)
                 if power:                       # all-seeing blue glow
                     pulse = 0.45 + 0.25 * math.sin(now * 6.0)
                     glow = QColor("#3ec8ff")
