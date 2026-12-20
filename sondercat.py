@@ -4776,7 +4776,7 @@ class Manager(QObject):
                                     r - cat.width()))
                 self._ac_job["target"] = QPoint(land_x, y)
                 self._ac_job["walk_to"] = QPoint(x, y)
-            elif kind == "app":
+            elif kind in ("app", "tab"):
                 # maximized / no room on top: walk along the floor to its
                 # taskbar icon and click that instead
                 self._ac_job["target"] = QPoint(
