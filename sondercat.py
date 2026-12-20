@@ -3026,7 +3026,8 @@ ART_EYE_MAX = (7.0, 5.0)           # how far a pupil may move (art px, sitting s
 # moving-pupil kit; every other pose keeps its eyes exactly as drawn
 ART_KIT_POSES = {"sit_a", "sit_b", "peek", "type_a", "type_b", "headphones", "dealer",
                  "guard", "blaster", "scroll_1", "scroll_2", "scroll_3",
-                 "stretch_mid"}
+                 "stretch_mid"} | {"desk_" + a + c for a in ("up", "kl", "km", "kr")
+                                   for c in ("", "_c")}
 
 
 class CatArt:
