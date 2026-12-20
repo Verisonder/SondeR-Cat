@@ -201,7 +201,7 @@ GLOBAL_DEFAULTS = {"stretch_minutes": 50, "sleep_seconds": 180,
                    "feed_last": 0, "bowl_pos": None, "bowl_hide_apps": False,
                    "guard_mode": False, "guard_timer_min": 0,
                    "hide_mode": False,
-                   "art_style": "new"}
+                   "art_style": "new", "gravity": True}
 
 (IDLE, KNEAD, SLEEP, CHASE, DRAG, STRETCH,
  OVERHEAT, SCROLLPLAY, PEEK, THINK, DANCE) = range(11)
@@ -4274,6 +4274,17 @@ class Manager(QObject):
                 if c.perch_hwnd is not None or c.perch_pending is not None:
                     c._end_perch(go_home=True)
 
+    def toggle_gravity(self):
+        g = self.cfg["global"]
+        g["gravity"] = not g.get("gravity", True)
+        save_config(self.cfg)
+        if g["gravity"]:
+            for c in self.cats:
+                c._settle_by_gravity()
+            self.say_primary("gravity ON 🪐 (jetpack for high places)", 3)
+        else:
+            self.say_primary("zero-g! I can float anywhere ✨", 3)
+
     def toggle_force_sleep(self):
         g = self.cfg["global"]
         g["force_sleep"] = not g.get("force_sleep", False)
@@ -5807,6 +5818,9 @@ class CatWindow(QWidget):
         # dragging / wobble
         self.dragging = False
         self.duck_gunner = False        # easter-egg: holding a gun, angry
+        self._jet = False               # flying with the jetpack (gravity)
+        self._grav_fall = False         # dropped mid-air: falling
+        QTimer.singleShot(1800, self._settle_by_gravity)   # start-up in the air
         self.rps_watching = False       # 🪨📄✂️ parked beside the RPS panel
         self.cards_watching = False     # 🃏 dealing blackjack on the table
         self.duck_super = False         # 15-streak power-up: blue aura ⚡
@@ -6135,6 +6149,11 @@ class CatWindow(QWidget):
 
         beh = menu.addMenu("Behavior")
         # --- checkable toggles first ---
+        grav = QAction("Gravity 🪐 (walks on the floor, jetpack up high)", menu)
+        grav.setCheckable(True)
+        grav.setChecked(self.gcfg.get("gravity", True))
+        grav.triggered.connect(mgr.toggle_gravity)
+        beh.addAction(grav)
         chase = QAction("Chase the cursor", menu)
         chase.setCheckable(True)
         chase.setChecked(self.gcfg["chase_enabled"])
@@ -6506,9 +6525,15 @@ class CatWindow(QWidget):
         SUPER CAT aura) so the canopy isn't cut off. The glide target is
         shifted with the window so the cat still lands where it should."""
         want = 0
+        pose = None
         if (getattr(self, "_parachute", False) and self.glide_target is not None
                 and not self.duck_gunner):
-            f = CAT_ART.frames.get("parachute")
+            pose = "parachute"
+        elif (getattr(self, "_jet", False) and not self.duck_gunner
+              and (self.glide_target is not None or self.state == CHASE)):
+            pose = "jet_1"                         # the jetpack cat is tall
+        if pose:
+            f = CAT_ART.frames.get(pose)
             if f:
                 k = self._art_k() * self.grow
                 want = max(0, int(f["gy"] * k - (TOP_MARGIN + ART_GROUND * k)) + 8)
@@ -7044,9 +7069,52 @@ class CatWindow(QWidget):
         self.update()
 
     # ------------------------------------------------------------- peeking --
+    def _gravity(self):
+        return bool(self.gcfg.get("gravity", True))
+
+    def _floor_y(self, pt=None):
+        """Window y that puts the feet on the floor (taskbar top)."""
+        scr = None
+        if pt is not None:
+            scr = QGuiApplication.screenAt(pt + QPoint(self.width() // 2,
+                                                       self.height() // 2))
+        scr = scr or self.screen() or QGuiApplication.primaryScreen()
+        # a padded window (parachute/jetpack/aura room) sits higher by the pad
+        return (scr.availableGeometry().bottom() - self._feet_offset()
+                - getattr(self, "_aura_pad", 0))
+
+    def _on_floor(self, y=None, pt=None):
+        return abs((self.y() if y is None else y) - self._floor_y(pt)) <= 6
+
+    def _settle_by_gravity(self):
+        """Gravity: a cat left hanging in mid-air (dropped, or found there
+        at start-up) falls to the floor. Window perches, the guard post and
+        game spots are surfaces/jobs, so those stay put."""
+        if (not self._gravity() or self.dragging or self.glide_target is not None
+                or self.perch_hwnd is not None or self.perch_pending is not None
+                or self.peeking or self.duck_gunner
+                or getattr(self, "rps_watching", False)
+                or getattr(self, "cards_watching", False)
+                or self.mgr.cfg["global"].get("guard_mode", False)
+                or self._on_floor()):
+            return
+        g = self._ground_point()
+        self._glide_to(g, speed=120)
+        self._jet = False
+        self._grav_fall = True
+        self._falling = True
+        self._parachute = False
+
     def _glide_to(self, pt, speed=1100):
         self.glide_target = QPoint(pt)
         self.glide_speed = speed
+        self._grav_fall = False
+        # gravity: walking only happens floor-to-floor; any trip that starts
+        # or ends off the floor is flown with the jetpack
+        self._jet = bool(self._gravity() and not (
+            self._on_floor() and self._on_floor(pt.y(), pt)))
+        if self._jet:
+            self.glide_speed = min(speed, 650)
         self._sync_float()
 
     def _glide_step(self, dt):
@@ -7057,7 +7125,11 @@ class CatWindow(QWidget):
             self.move(self.glide_target)
             self._sync_float()
             self.glide_target = None
+            self._jet = False
+            self._grav_fall = False
             return
+        if getattr(self, "_grav_fall", False):    # falling: speed up
+            self.glide_speed = min(2400.0, self.glide_speed + 2600.0 * dt)
         step = min(d, getattr(self, 'glide_speed', 1100) * dt)
         self._move_dist = getattr(self, "_move_dist", 0.0) + step
         self._fx += step * dx / d
@@ -7120,8 +7192,14 @@ class CatWindow(QWidget):
     def _chase_step(self, cur, now, dt):
         c = self.mapToGlobal(self.cat_rect().center())
         dx, dy = cur.x() - c.x(), cur.y() - c.y()
+        if self._gravity():
+            # gravity: run along the floor under the pointer (jetpack down
+            # first if it starts up high)
+            dy = self._floor_y() - self.y()
+            self._jet = abs(dy) > 6
         d = math.hypot(dx, dy)
         if d < 70:
+            self._jet = False
             self.state = IDLE
             self.chase_cooldown = now + 4
             if self.gcfg.get("guard_mode", False):
@@ -7234,6 +7312,7 @@ class CatWindow(QWidget):
                         ["back to my post. 😾", "I have a JOB to do.",
                          "nice try. resuming patrol."]), 2.2)
                     self._glide_to(post, speed=600)
+            self._settle_by_gravity()                 # let go mid-air: falls
             self.mgr.save_all()
 
     def _swing_step(self, cur_x):
@@ -8292,6 +8371,13 @@ class CatWindow(QWidget):
             return ("dangle_l" if CAT_ART.has("dangle_l") else "dangle"), False
         if moving and getattr(self, "_falling", False):
             return "dangle", False
+        if (getattr(self, "_jet", False) and (moving or self.state == CHASE)
+                and CAT_ART.has("jet_1")):
+            # jetpack flight: flames flicker; engines cut just before landing
+            gt = self.glide_target
+            if gt is not None and math.hypot(gt.x() - self.x(), gt.y() - self.y()) < 30:
+                return "jet_0", False
+            return ("jet_1", "jet_2", "jet_3", "jet_2")[int(now / 0.07) % 4], False
         if (now < self.startle_until and self.state == IDLE and not moving
                 and CAT_ART.has("startle")):
             return "startle", self.flip           # jolted: wide eyes, mouth open
@@ -8512,6 +8598,8 @@ class CatWindow(QWidget):
             ph = getattr(self, "_move_dist", 0.0) / max(
                 1.0, 1.09 * CAT_ART.sit_h * k * g) * 4 * math.pi
             lift = abs(math.sin(ph)) * 10 * k * g
+        if name.startswith("jet_"):               # hovering bob
+            lift = math.sin(now * 7.0) * 5 * k * g
         if name == "jump_2":                      # airborne: up and down
             j0 = getattr(self, "_art_j0", now)
             fj = (now - j0) / max(0.2, self.jump_until - j0)
