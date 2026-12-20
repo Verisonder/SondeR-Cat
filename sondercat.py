@@ -6807,8 +6807,10 @@ class CatWindow(QWidget):
                 and not mgr.guide_active):
             self.startle_cooldown = now + 6
             self.startle_until = now + 0.9
-            self.jump_until = now + 0.7
-            self.wobble = 10
+            self._startle_t0 = now
+            if not self._new_art():                # classic keeps its jolt
+                self.jump_until = now + 0.7
+                self.wobble = 10
             self.say("!!!", 1.2)
 
         # chase trigger (works from idle, thinking, AND while hidden)
@@ -7382,9 +7384,11 @@ class CatWindow(QWidget):
                 self.state = IDLE
                 self.sleep_at = t + self.gcfg["sleep_seconds"]
                 self.startle_until = t + 1.1
+                self._startle_t0 = t
                 self.startle_cooldown = t + 2
-                self.jump_until = t + 0.45
-                self.wobble = 10
+                if not self._new_art():            # classic keeps its jolt
+                    self.jump_until = t + 0.45
+                    self.wobble = 10
                 self.say(random.choice(["!!!", "WHA-?! 🙀", "hsss!! 🙀",
                                         "HUH?!", "I'm up! I'm up!"]), 1.4)
                 self.update()
@@ -8765,6 +8769,10 @@ class CatWindow(QWidget):
             ph = getattr(self, "_move_dist", 0.0) / max(
                 1.0, 1.09 * CAT_ART.sit_h * k * g) * 4 * math.pi
             lift = abs(math.sin(ph)) * 10 * k * g
+        if name == "startle":                     # one little hop, no wiggle
+            fs = (now - getattr(self, "_startle_t0", 0.0)) / 0.32
+            if 0.0 <= fs < 1.0:
+                lift = math.sin(math.pi * fs) * 22 * k * g
         if name.startswith("jet_"):               # hovering bob
             lift = math.sin(now * 7.0) * 5 * k * g
         if name == "jump_2" and now < self.jump_until:   # airborne: up and down
