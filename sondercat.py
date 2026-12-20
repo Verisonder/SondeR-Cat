@@ -4734,21 +4734,34 @@ class Manager(QObject):
                 x = max(scr.left(), min(hx - cat.width() // 2,
                                         scr.right() - cat.width()))
                 y = hy + 30 - cat._feet_offset()
-            if cat.perch_hwnd is not None:
-                cat._end_perch(go_home=False)
-            cat.state = IDLE
-            cat._glide_to(QPoint(x, y), speed=650)
-            cat.say(random.choice(["not on my watch 🚫", "nope. closing that.",
-                                   "blocked! 😾"]), 2.0)
-            self._ac_job = {"hwnd": hwnd, "kind": kind, "entry": entry,
+            self._ac_job = {"target": QPoint(x, y), "flying": False,
+                            "hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
             if entry == "__shorts__":
-                cat.say("no YT Shorts for you 📵", 2.5)
+                self._shorts_verify(self._ac_job)      # fly only once sure
             return
         if now - job["t0"] > 14 or cat.dragging:
             self._ac_job = None                            # give up
             return
         if job["step"] == "go":
+            if job.get("verify", True) is False:           # not a Short after all
+                self._shorts_seen.pop((job["hwnd"], job["title"]), None)
+                self._ac_job = None
+                cat._settle_by_gravity()
+                return
+            if job.get("verify", True) is None:
+                return                                     # still checking
+            if not job["flying"]:
+                job["flying"] = True
+                if cat.perch_hwnd is not None:
+                    cat._end_perch(go_home=False)
+                cat.state = IDLE
+                cat._glide_to(job["target"], speed=650)
+                if job["entry"] != "__shorts__":
+                    cat.say(random.choice(["not on my watch 🚫",
+                                           "nope. closing that.",
+                                           "blocked! 😾"]), 2.0)
+                return
             if cat.glide_target is None:
                 job["step"] = "swat"
                 job["t1"] = now
@@ -4784,30 +4797,44 @@ class Manager(QObject):
 
     def _shorts_hit(self, ac):
         """A browser window whose open tab is a YouTube Short. The window
-        title doesn't say, so each new YouTube title gets its address read
-        once, in the background (results cached by window + title)."""
+        title doesn't say, so the page address is read in the background
+        (cached per window + title). A bare "YouTube" title is the same for
+        Home and for a Short that is still loading, so that one is never
+        trusted for long; and every hit is checked again before acting."""
         import threading
+        now = time.time()
         cache = self.__dict__.setdefault("_shorts_seen", {})
+        if len(cache) > 300:
+            cache.clear()
         for hwnd, title in ac.youtube_windows():
             key = (hwnd, title)
+            page = re.sub(r"^\(\d+\)\s*", "", title.lower())
+            generic = page.split(" - ")[0].strip() == "youtube"
             v = cache.get(key)
-            if v is True:
+            if v is not None and v[0] != "busy" and generic and now - v[1] > 3:
+                v = None                                  # re-check it
+            if v is not None and v[0] is True:
                 return hwnd, "tab", "__shorts__"
             if v is None:
-                cache[key] = "busy"
-                if len(cache) > 300:
-                    cache.clear()
-                    cache[key] = "busy"
-                if "#shorts" in title.lower():
-                    cache[key] = True
-                    return hwnd, "tab", "__shorts__"
+                cache[key] = ("busy", now)
 
                 def look(k=key, h=hwnd):
                     url = WinCloser.browser_url(h).lower()
-                    cache[k] = ("/shorts/" in url)
+                    cache[k] = ("/shorts/" in url, time.time())
                     self._shorts_dbg = f"{k[1][:60]!r} -> {url[:90]!r}"
                 threading.Thread(target=look, daemon=True).start()
         return None
+
+    def _shorts_verify(self, job):
+        """Read the address once more right before acting on a Short."""
+        import threading
+
+        def look():
+            url = WinCloser.browser_url(job["hwnd"]).lower()
+            job["verify"] = "/shorts/" in url
+            self._shorts_dbg = f"verify -> {url[:90]!r}"
+        job["verify"] = None
+        threading.Thread(target=look, daemon=True).start()
 
     def toggle_no_shorts(self):
         g = self.cfg["global"]
