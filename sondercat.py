@@ -5465,7 +5465,8 @@ class SettingsWindow(QWidget):
         QLabel#group { color: #ffffff; font-weight: 700; font-size: 14px;
                        padding-top: 10px; }
         QListWidget { background: #1c1c22; color: #e9e9ee; border: none;
-                      border-radius: 10px; padding: 6px; font-size: 14px; }
+                      border-radius: 10px; padding: 6px; font-size: 14px;
+                      outline: 0; }
         QListWidget::item { padding: 9px 10px; border-radius: 7px; }
         QListWidget::item:selected { background: #34343f; color: #ffffff; }
         QScrollArea, QWidget#page { background: transparent; border: none; }
@@ -5500,6 +5501,7 @@ class SettingsWindow(QWidget):
         self.setStyleSheet(self.QSS)
         self.resize(760, 560)
         self._menu = None
+        self._old_menus = []
         self._section = 0
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 16, 18, 16)
@@ -5527,8 +5529,8 @@ class SettingsWindow(QWidget):
         self.nav.setFixedWidth(210)
         self.nav.currentRowChanged.connect(self._show_section)
         # clicking the row that is already current must still open it
-        self.nav.itemClicked.connect(
-            lambda it: self._show_section(self.nav.row(it)))
+        self.nav.itemClicked.connect(self._nav_clicked)
+        self.nav.setFocusPolicy(Qt.NoFocus)        # no white focus box
         body.addWidget(self.nav)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -5577,13 +5579,26 @@ class SettingsWindow(QWidget):
     def _clean(text):
         return text.replace("&", "").strip()
 
+    def _nav_clicked(self, item):
+        row = self.nav.row(item)
+        if row == self._section and getattr(self, "_page_failed", False):
+            self._show_section(row)              # retry a page that failed
+
+    def closeEvent(self, ev):
+        for m in self._old_menus:                # safe now: nothing uses them
+            m.deleteLater()
+        self._old_menus = []
+        super().closeEvent(ev)
+
     def _collect(self, cat):
         """Fresh menu -> sections. Done every time a section is shown, so
         a page never points at menu items that were rebuilt meanwhile."""
-        old = self._menu
+        # Old menus are kept alive while the window is open: deleting them
+        # lets Windows hand their memory to the next menu's items, and Qt
+        # then reports those fresh items as "already deleted".
+        if self._menu is not None:
+            self._old_menus.append(self._menu)
         self._menu = cat.build_menu()
-        if old is not None:
-            old.deleteLater()
         sections = []
         general = []
         for a in self._menu.actions():
@@ -5624,7 +5639,9 @@ class SettingsWindow(QWidget):
             fresh = dict(self._collect(cat)) if cat is not None else {}
             acts = fresh.get(title, self._sections[row][1])
             self._build_page(title, acts)
+            self._page_failed = False
         except Exception:
+            self._page_failed = True
             err = traceback.format_exc()
             for path in (ERROR_LOG, os.path.join(
                     os.path.dirname(os.path.abspath(__file__)),
