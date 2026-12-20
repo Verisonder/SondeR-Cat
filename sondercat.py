@@ -6288,11 +6288,11 @@ class SettingsWindow(QWidget):
             for a in menu.actions():
                 if a.isSeparator():
                     continue
-                if a.menu() is not None:
+                if a.menu() is not None and not a.text().startswith("Updates"):
                     sections.append((self._clean(a.text()),
                                      self._snap(a.menu().actions(), [a.text()])))
                 elif not a.text().startswith(("Quit", "Settings window")):
-                    general.append(a)
+                    general.append(a)          # Updates shows inside General
             if general:
                 sections.insert(0, ("General 🐾", self._snap(general, [])))
             return sections
