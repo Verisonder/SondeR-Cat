@@ -122,9 +122,9 @@ _linux_preflight_warn()
 
 try:
     from PySide6.QtCore import (Qt, QTimer, QObject, QPoint, QPointF, QRect,
-                            Signal)
+                            QRectF, Signal)
     from PySide6.QtGui import (QAction, QColor, QCursor, QFont,
-                               QGuiApplication, QIcon, QPainter,
+                               QGuiApplication, QIcon, QImage, QPainter,
                                QPainterPath, QPixmap, QFontMetrics, QPolygonF, QPen)
     from PySide6.QtWidgets import (QApplication, QColorDialog, QInputDialog,
                                    QLineEdit, QMenu, QMessageBox,
@@ -200,7 +200,8 @@ GLOBAL_DEFAULTS = {"stretch_minutes": 50, "sleep_seconds": 180,
                    "feeding": False, "food_level": 1.0, "water_level": 1.0,
                    "feed_last": 0, "bowl_pos": None, "bowl_hide_apps": False,
                    "guard_mode": False, "guard_timer_min": 0,
-                   "hide_mode": False}
+                   "hide_mode": False,
+                   "art_style": "new"}
 
 (IDLE, KNEAD, SLEEP, CHASE, DRAG, STRETCH,
  OVERHEAT, SCROLLPLAY, PEEK, THINK, DANCE) = range(11)
@@ -2540,6 +2541,10 @@ class GuardBeam(QWidget):
                   + int((lens[0] + 0.5) * scale * cat.grow) - self.x())
             oy = (cr.top() + TOP_MARGIN
                   + int((lens[1] + 1.0) * scale * cat.grow) - self.y())
+            tp = getattr(cat, "_torch_px", None)
+            if tp and cat._new_art():           # new art: the drawn lens
+                ox = cr.left() + tp[0] - self.x()
+                oy = cr.top() + tp[1] - self.y()
         except Exception:
             ox, oy = w // 2, h // 2
         t = self._phase
@@ -2889,6 +2894,147 @@ class AskBox(QWidget):
             super().keyPressEvent(ev)
 
 
+# ------------------------------------------------------------ new-style art --
+# The new cat is real pixel art (assets/cat/cat.png, one sheet holding every
+# pose) plus assets/cat/cat.json (where each pose sits on the sheet, its feet
+# line, its centre line and where its eyes are). Poses are placed in a fixed
+# "art box" measured in art pixels and drawn at ART_K * Size screen px per art
+# px, so Size 6 shows a ~150 px tall sitting cat just like the classic one.
+ART_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "cat")
+ART_FILES = ["assets/cat/cat.png", "assets/cat/cat.json"]
+ART_BOX_W, ART_BOX_H, ART_GROUND = 460, 340, 332
+ART_K = 0.085                      # screen px per art px, per Size step
+ART_SCLERA = (252, 243, 222)       # shows where the iris slides away
+ART_EYE_MAX = (6.0, 4.5)           # how far an iris may slide (art px)
+
+
+class CatArt:
+    """The new-style art sheet. load() returns None when the files are
+    missing or broken, and the app then simply draws the classic cat."""
+
+    def __init__(self, sheet, meta):
+        self.sheet = sheet
+        self.meta = meta
+        self.frames = meta["frames"]
+        self.sit_h = float(meta.get("sit_h", 300))
+        self._full = {}
+        self._scaled = {}
+
+    @staticmethod
+    def load():
+        try:
+            with open(os.path.join(ART_DIR, "cat.json"), "r",
+                      encoding="utf-8") as f:
+                meta = json.load(f)
+            sheet = QImage(os.path.join(ART_DIR, "cat.png"))
+            if sheet.isNull() or int(meta.get("version", 0)) != 1:
+                return None
+            ok, _msg = validate_art(meta, sheet.width(), sheet.height())
+            if not ok:
+                return None
+            return CatArt(sheet.convertToFormat(
+                QImage.Format_ARGB32_Premultiplied), meta)
+        except Exception:
+            return None
+
+    def has(self, name):
+        return name in self.frames
+
+    def full(self, name, flip=False):
+        """Full-resolution pose (mirrored when flip)."""
+        key = (name, flip)
+        img = self._full.get(key)
+        if img is None:
+            f = self.frames[name]
+            img = self.sheet.copy(f["x"], f["y"], f["w"], f["h"])
+            if flip:
+                img = img.mirrored(True, False)
+            self._full[key] = img
+        return img
+
+    def place(self, name, flip=False):
+        """Top-left of the pose inside the art box, in art px."""
+        f = self.frames[name]
+        cx = (f["w"] - 1 - f["cx"]) if flip else f["cx"]
+        return ART_BOX_W / 2.0 - cx, ART_GROUND - f["gy"]
+
+    def scaled(self, name, k, flip=False, hot=False):
+        """The pose smoothly scaled to k screen px per art px, plus its eyes
+        (socket masks and the untouched iris patches) at that size."""
+        key = (name, round(k, 4), flip, hot)
+        hit = self._scaled.get(key)
+        if hit is not None:
+            return hit
+        if len(self._scaled) > 400:
+            self._scaled.clear()
+        f = self.frames[name]
+        src = self.full(name, flip)
+        w, h = max(1, round(f["w"] * k)), max(1, round(f["h"] * k))
+        img = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        if hot:                                   # overheat: glowing red
+            tp = QPainter(img)
+            tp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+            tp.fillRect(img.rect(), QColor(255, 40, 20, 110))
+            tp.end()
+        eyes = []
+        for e in f.get("eyes", []):
+            rows = e["rows"]
+            ew, eh = len(rows[0]), len(rows)
+            ex = (f["w"] - e["x"] - ew) if flip else e["x"]
+            mask = QImage(ew, eh, QImage.Format_ARGB32_Premultiplied)
+            mask.fill(Qt.transparent)
+            for yy, row in enumerate(rows):
+                if flip:
+                    row = row[::-1]
+                for xx, c in enumerate(row):
+                    if c == "1":
+                        mask.setPixel(xx, yy, 0xFFFFFFFF)
+            x0, y0 = int(ex * k), int(e["y"] * k)
+            x1, y1 = int(math.ceil((ex + ew) * k)), int(math.ceil((e["y"] + eh) * k))
+            mw, mh = max(1, x1 - x0), max(1, y1 - y0)
+            m = mask.scaled(mw, mh, Qt.IgnoreAspectRatio,
+                            Qt.SmoothTransformation)
+            patch = img.copy(x0, y0, mw, mh)
+            pp = QPainter(patch)                  # keep only the socket
+            pp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            pp.drawImage(0, 0, m)
+            pp.end()
+            eyes.append((x0, y0, m, patch))
+        hit = (img, eyes)
+        self._scaled[key] = hit
+        return hit
+
+
+def validate_art(meta, sheet_w=None, sheet_h=None):
+    """Sanity-check cat.json (used at load and by the updater)."""
+    try:
+        fr = meta["frames"]
+        need = ["sit_a", "sit_b", "blink", "yawn", "groom", "type_a",
+                "type_b", "sleep", "stretch", "dangle", "peek",
+                "run_1", "walk_1", "jump_2"]
+        for n in need:
+            if n not in fr:
+                return False, f"cat.json has no {n} pose"
+        for n, f in fr.items():
+            for k in ("x", "y", "w", "h", "gy", "cx"):
+                if k not in f:
+                    return False, f"cat.json: {n} lacks {k}"
+            if sheet_w is not None and (f["x"] + f["w"] > sheet_w
+                                        or f["y"] + f["h"] > sheet_h):
+                return False, f"cat.json: {n} is outside the sheet"
+            for e in f.get("eyes", []):
+                if not e["rows"] or any(len(r) != len(e["rows"][0])
+                                        for r in e["rows"]):
+                    return False, f"cat.json: bad eye in {n}"
+        return True, "ok"
+    except Exception as e:
+        return False, f"cat.json unreadable ({e})"
+
+
+CAT_ART = None          # loaded once the QApplication exists (see main)
+
+
 class _CallBridge(QObject):
     """Marshal callables from worker threads onto the GUI thread."""
     call = Signal(object)
@@ -2987,11 +3133,76 @@ class Manager(QObject):
         self.timer.timeout.connect(self.tick)
         self.timer.start(500)
 
+        if CAT_ART is None:                 # new art missing: fetch it quietly
+            QTimer.singleShot(4000, self._heal_art)
+
         app.aboutToQuit.connect(self.save_all)
 
     # ------------------------------------------------------------- shared ---
     def primary(self):
         return self.cats[0] if self.cats else None
+
+    # ------------------------------------------------------------ art style --
+    def set_art_style(self, style):
+        """'new' or 'classic'. Every cat keeps its feet where they are."""
+        if style == "new" and CAT_ART is None:
+            self.say_primary("the new look is still downloading… 🐾", 4)
+            self._heal_art()
+            return
+        keep = [(c, c.x() + c.width() // 2, c.y() + c._feet_offset())
+                for c in self.cats]
+        self.cfg["global"]["art_style"] = style
+        save_config(self.cfg)
+        for c, cx, fy in keep:
+            c._resize_to_sprite()
+            c.move(cx - c.width() // 2, fy - c._feet_offset())
+            c._sync_float()
+            c.update()
+
+    def _heal_art(self):
+        """Download assets/cat/cat.png + cat.json when they're missing (an
+        older updater only fetched the files it knew about). Runs on a
+        worker thread; the cats switch to the new look once it's in."""
+        if getattr(self, "_art_healing", False):
+            return
+        self._art_healing = True
+        import threading
+
+        def ui(fn):
+            self._call_bridge.call.emit(fn)
+
+        def work():
+            import urllib.request
+            app_dir = os.path.dirname(os.path.abspath(__file__))
+            try:
+                blobs = {}
+                for name in ART_FILES:
+                    req = urllib.request.Request(
+                        self.UPDATE_BASE + name,
+                        headers={"User-Agent": "SondeRcat"})
+                    with urllib.request.urlopen(req, timeout=40) as r:
+                        blobs[name] = r.read()
+                meta = json.loads(blobs["assets/cat/cat.json"].decode("utf-8"))
+                ok, _m = validate_art(meta)
+                if not ok or not blobs["assets/cat/cat.png"].startswith(b"\x89PNG"):
+                    raise ValueError("bad art download")
+                for name, data in blobs.items():
+                    dest = os.path.join(app_dir, name)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "wb") as f:
+                        f.write(data)
+
+                def done():
+                    global CAT_ART
+                    CAT_ART = CatArt.load()
+                    self._art_healing = False
+                    if CAT_ART is not None and self.cfg["global"].get(
+                            "art_style", "new") != "classic":
+                        self.set_art_style("new")
+                ui(done)
+            except Exception:
+                self._art_healing = False
+        threading.Thread(target=work, daemon=True).start()
 
     def say_primary(self, text, secs=3.0, color=None):
         if self.primary():
@@ -3108,7 +3319,7 @@ class Manager(QObject):
     UPDATE_FILES = ["sondercat.py", "sprites.py", "sonder_agent.py",
                     "ANIMATIONS.md", "README.md", "requirements.txt",
                     "meow.wav", "sondercat_gray.ico",
-                    "sounds/purr_pet.wav", "sounds/purr_sleep.wav"]
+                    "sounds/purr_pet.wav", "sounds/purr_sleep.wav"] + ART_FILES
 
     def _fetch(self, name):
         import urllib.request, urllib.error
@@ -3253,6 +3464,11 @@ class Manager(QObject):
                 ok, msg = validate_sprites(ns)
                 if not ok:
                     raise ValueError(f"bad sprites in update: {msg}")
+                ok, msg = validate_art(json.loads(
+                    blobs["assets/cat/cat.json"].decode("utf-8")))
+                if not ok or not blobs["assets/cat/cat.png"].startswith(
+                        b"\x89PNG"):
+                    raise ValueError(f"bad cat art in update: {msg}")
                 app_dir = os.path.dirname(os.path.abspath(__file__))
                 for name, data in changed.items():
                     dest = os.path.join(app_dir, name)
@@ -5222,20 +5438,35 @@ class CatWindow(QWidget):
     def _sync_float(self):
         self._fx, self._fy = float(self.x()), float(self.y())
 
+    # ---- new-style art: the cat lives in a fixed "art box" (see CatArt) --
+    def _new_art(self):
+        return (CAT_ART is not None
+                and self.mgr.cfg["global"].get("art_style", "new") != "classic")
+
+    def _art_k(self):
+        """Screen px per art px (without the 'big' grow)."""
+        return ART_K * self.scale
+
+    def _box_size(self):
+        """Width/height of the cat's box in screen px (without grow)."""
+        if self._new_art():
+            k = self._art_k()
+            return ART_BOX_W * k, ART_BOX_H * k
+        return sprites.GRID_W * self.scale, sprites.GRID_H * self.scale
+
     def _resize_to_sprite(self):
         self._frame_cache = {}
         self.side = max(14, 3 * self.scale)
         pad = getattr(self, "_aura_pad", 0)
-        self.setFixedSize(int(sprites.GRID_W * self.scale * self.grow)
-                          + 2 * self.side + 2 * pad,
-                          int(sprites.GRID_H * self.scale * self.grow)
-                          + TOP_MARGIN + pad)
+        bw, bh = self._box_size()
+        self.setFixedSize(int(bw * self.grow) + 2 * self.side + 2 * pad,
+                          int(bh * self.grow) + TOP_MARGIN + pad)
 
     def cat_rect(self):
         pad = getattr(self, "_aura_pad", 0)
+        bw, bh = self._box_size()
         return QRect(self.side + pad, TOP_MARGIN + pad,
-                     int(sprites.GRID_W * self.scale * self.grow),
-                     int(sprites.GRID_H * self.scale * self.grow))
+                     int(bw * self.grow), int(bh * self.grow))
 
     def _set_aura_pad(self, px):
         """Grow (or shrink) a transparent margin around the window so the
@@ -5794,8 +6025,36 @@ class CatWindow(QWidget):
             "  • Test it right now from this menu!")
 
     # ------------------------------------------------------------ main tick -
+    def _art_chute_pad(self):
+        """The new parachute pose is much taller than the cat: while it
+        drifts down, grow a transparent margin on top (same trick as the
+        SUPER CAT aura) so the canopy isn't cut off. The glide target is
+        shifted with the window so the cat still lands where it should."""
+        want = 0
+        if (getattr(self, "_parachute", False) and self.glide_target is not None
+                and not self.duck_gunner):
+            f = CAT_ART.frames.get("parachute")
+            if f:
+                k = self._art_k() * self.grow
+                want = max(0, int(f["gy"] * k - (TOP_MARGIN + ART_GROUND * k)) + 8)
+        have = getattr(self, "_chute_pad", 0)
+        if want == have:
+            return
+        cur = getattr(self, "_aura_pad", 0)
+        if cur not in (0, have):
+            return                     # the pad belongs to something else
+        self._set_aura_pad(want)
+        if self.glide_target is not None:
+            self.glide_target = self.glide_target - QPoint(want - cur, want - cur)
+        self._chute_pad = want
+
     def tick(self):
         now = time.time()
+        if self._new_art():
+            self._art_chute_pad()
+        elif getattr(self, "_chute_pad", 0):
+            self._set_aura_pad(0)
+            self._chute_pad = 0
         # stop the pet-purr ~5s after the last pet (or immediately if the
         # index-0 cat and sounds got turned off)
         if self._purring and (now > self._petting_until
@@ -6318,6 +6577,7 @@ class CatWindow(QWidget):
             self.glide_target = None
             return
         step = min(d, getattr(self, 'glide_speed', 1100) * dt)
+        self._move_dist = getattr(self, "_move_dist", 0.0) + step
         self._fx += step * dx / d
         self._fy += step * dy / d
         if dx > 24:
@@ -6395,6 +6655,7 @@ class CatWindow(QWidget):
             return
         speed = 340.0                       # px / second, smooth
         step = min(speed * dt, d)
+        self._move_dist = getattr(self, "_move_dist", 0.0) + step
         self._fx += step * dx / d
         self._fy += step * dy / d
         # direction (with hysteresis) — used to lean into the run
@@ -6451,6 +6712,13 @@ class CatWindow(QWidget):
                 TOP_MARGIN + int(1.5 * self.scale))
             self._drag_prev_cursor = ev.globalPosition().toPoint()
             self._drag_room = int(0.42 * sprites.GRID_H * self.scale)
+            if self._new_art():
+                # the new cat hangs from its raised paws at the box top;
+                # its legs need room below the box
+                k = self._art_k() * self.grow
+                self._drag_target_offset = QPoint(
+                    self.width() // 2, TOP_MARGIN + int(10 * k))
+                self._drag_room = int(150 * k)
             self.setFixedSize(self.width(), self.height() + self._drag_room)
             self._last_drag_x = ev.globalPosition().toPoint().x()
             self._last_drag_dir = 0
@@ -6494,6 +6762,8 @@ class CatWindow(QWidget):
             head = QRect(self.side + x0 * self.scale,
                          TOP_MARGIN + y0 * self.scale,
                          (x1 - x0) * self.scale, (y1 - y0) * self.scale)
+            if self._new_art():
+                head = self._art_head_rect()
             if head.contains(ev.position().toPoint()):
                 self.pet_accum += 1
                 now = time.time()
@@ -6654,6 +6924,8 @@ class CatWindow(QWidget):
                 out.append(int(px / dpr))
         return out
     def _feet_offset(self):
+        if self._new_art():
+            return TOP_MARGIN + int(ART_GROUND * self._art_k())
         return TOP_MARGIN + int((sprites.GRID_H - 2) * self.scale)
 
     def _dpr(self):
@@ -7431,229 +7703,295 @@ class CatWindow(QWidget):
                                           sx + 0.5 + grow * 2,
                                           sy + 0.5 + grow * 2), col)
 
-    def paintEvent(self, _ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, False)
-        now = time.time()
-        s = self.scale
+    # ------------------------------------------------ new-style cat drawing --
+    _RUN = ["run_1", "runm_1", "run_2", "runm_2",
+            "run_3", "runm_3", "run_4", "runm_4"]
+    _WALK = ["walk_1", "walk_2", "walk_3", "walk_4", "walk_5", "walk_6"]
 
-        name = self._frame_name()
-        hot = (self.state == OVERHEAT)
-        # face the CENTER of the screen while typing AND while just standing
-        # around (idle/thinking): cat on the right half looks left, cat on
-        # the left half looks right (art faces left by default, so flip when
-        # the cat is on the LEFT half). Only while standing still — a cat
-        # mid-walk would visibly pop-flip crossing the middle — and never on
-        # guard duty (the helmet/flashlight overlays aren't mirrored).
-        face_flip = False
-        flip_state = (self.state in (KNEAD, OVERHEAT)
-                      or (self.state in (IDLE, THINK)
-                          and self.glide_target is None
-                          and not self.dragging
-                          and not self.mgr.cfg["global"].get(
-                              "guard_mode", False)))
-        if flip_state:
-            scr = (self.screen() or QGuiApplication.primaryScreen()).geometry()
-            cat_cx = self.x() + self.width() // 2
-            screen_mid = (scr.left() + scr.right()) // 2
-            face_flip = cat_cx < screen_mid       # left half → face right
-        img = self._frame_image(name, face_flip, hot).copy()
+    def _wearing_headphones(self):
+        return (self.gcfg.get("dance_music", True)
+                and self.mgr.music_mode in ("listen", "dance")
+                and not self.mgr.cfg["global"].get("guard_mode", False)
+                and self.mgr._duck_game is None)
 
-        # headphones: music app playing = worn while dancing; browser
-        # audio = worn quietly on whatever the cat is doing
-        wearing = (self.gcfg.get("dance_music", True)
-                   and self.mgr.music_mode in ("listen", "dance")
-                   and not self.mgr.cfg["global"].get("guard_mode", False)
-                   and self.mgr._duck_game is None)
-        if wearing:
-            hp = QPainter(img)
-            dkc = QColor("#2a2a33")
-            ltc = QColor("#7d7d94")
-            whc = QColor("#ffffff")           # matches the cat-body outline
-            # NOTE: the base sprite is never mirrored (facing is shown by
-            # the run tilt), so the headset must not mirror either
-            dcells, lcells = self._headset_cells(name)
-            if face_flip:                      # frame is mirrored → mirror cups
-                W0 = sprites.GRID_W - 1
-                dcells = [(W0 - hx, hy) for (hx, hy) in dcells]
-                lcells = [(W0 - hx, hy) for (hx, hy) in lcells]
-            # white outline ONLY on the small outer edge of each cup (the bit
-            # that sticks out into the background) — never the band. The band
-            # is a short 2-cell-tall arc; the cups are tall (4-5 cell) vertical
-            # runs, so we outline only cells that sit in a tall column.
-            solid = set(dcells) | set(lcells)
-            W, H = sprites.GRID_W, sprites.GRID_H
-            col_h = {}
-            for (hx, hy) in dcells:
-                col_h[hx] = col_h.get(hx, 0) + 1
-            xs = [x for x, _ in dcells]
-            midx = (min(xs) + max(xs)) / 2.0 if xs else W / 2.0
-            halo = set()
-            for (hx, hy) in dcells:
-                if col_h.get(hx, 0) < 4:
-                    continue                 # band cell -> no outline
-                out = -1 if hx < midx else 1
-                if (hx + out, hy) in solid:
-                    continue                 # inner column -> not an edge
-                for nb in ((hx + out, hy),           # outer face
-                           (hx, hy - 1), (hx, hy + 1),        # top/bottom cap
-                           (hx + out, hy - 1), (hx + out, hy + 1)):  # corners
-                    if nb not in solid and 0 <= nb[0] < W and 0 <= nb[1] < H:
-                        halo.add(nb)
-            # no outline in the typing/kneading (side) poses — it caused
-            # rendering trouble there; just draw the cups cleanly
-            if not name.startswith(("type_", "knead_")):
-                for (hx, hy) in halo:
-                    hp.fillRect(hx * s, hy * s, s, s, whc)
-            for (hx, hy) in dcells:
-                hp.fillRect(hx * s, hy * s, s, s, dkc)
-            for (hx, hy) in lcells:
-                hp.fillRect(hx * s, hy * s, s, s, ltc)
-            hp.end()
-
-        # guard mode: tactical helmet on the head + flashlight in paw
+    def _art_face_flip(self):
+        """Front poses face the middle of the screen while standing around
+        (same rule as the classic cat)."""
+        if self.glide_target is not None or self.dragging:
+            return False
+        if self.state not in (KNEAD, OVERHEAT, IDLE, THINK):
+            return False
         if self.mgr.cfg["global"].get("guard_mode", False):
-            gp = QPainter(img)
-            self._draw_helmet(gp, name, s)
-            self._draw_flashlight(gp, name, s)
-            gp.end()
+            return False
+        scr = (self.screen() or QGuiApplication.primaryScreen()).geometry()
+        return (self.x() + self.width() // 2) > (scr.left() + scr.right()) // 2
 
-        eyes = sprites.EYE_CELLS.get(name)
-        if eyes:
-            if face_flip:                      # frame mirrored → mirror eyes
-                W0 = sprites.GRID_W - 1
-                eyes = [(W0 - sprites.EYE_W + 1 - ex, ey) for (ex, ey) in eyes]
-            guarding = self.mgr.cfg["global"].get("guard_mode", False)
-            power = (self.index == 0
-                     and (self.mgr.ai_busy
-                          or self.mgr.guide_active
-                          or (self.mgr._ask_box is not None
-                              and self.mgr._ask_box.isVisible())))
-            if self.state == THINK and not power:
-                offx, offy = -s // 3, -s // 2
-            elif self.state == SCROLLPLAY:
-                offx, offy = -(s * 3) // 4, (s * 3) // 4
-            elif guarding:
-                # patrol gaze: look toward the side the torch points,
-                # with a slow scanning drift
-                left_side = self._guard_side() == 1
-                drift = math.sin(now * 1.7) * (s * 0.3)
-                offx = int((-1 if left_side else 1) * (s * 0.7) + drift)
-                offy = s // 4
-            else:
-                cur = QCursor.pos()
-                c = self.mapToGlobal(self.cat_rect().center())
-                ang = math.atan2(cur.y() - c.y(), cur.x() - c.x())
-                f = min(1.0, self._dist_to_cursor(cur) / 300)
-                offx = int(round(math.cos(ang) * f * (s * 0.75)))
-                offy = int(round(math.sin(ang) * f * (s * 0.75)))
-            pal = (sprites.OVERHEAT_PALETTE if self.state == OVERHEAT
-                   else self.palette())
-            pc = QColor(pal["P"])
-            ew_x, ew_y = sprites.EYE_W * s, sprites.EYE_H * s
-            pw = 2 * s                     # pupil size (px)
-            pp = QPainter(img)
-            if power:
-                # all-seeing mode: glowing blue eyes while the brain works
-                pc = QColor("#3ec8ff")
-                pulse = 0.38 + 0.26 * math.sin(now * 6.0)
-                halo = QColor("#56d9ff")
-                halo.setAlphaF(max(0.0, min(1.0, pulse)))
-                pp.setPen(Qt.NoPen)
-                pp.setBrush(halo)
-                grid = sprites.FRAMES.get(name)
-                tint = QColor("#b8ecff")
-                for (ex, ey) in eyes:
-                    cxp = ex * s + ew_x / 2.0
-                    cyp = ey * s + ew_y / 2.0
-                    pp.drawEllipse(QPointF(cxp, cyp),
-                                   ew_x * 1.15, ew_y * 1.15)
-                if grid:
-                    W0 = sprites.GRID_W - 1
-                    for gy, row in enumerate(grid):
-                        for gx, c in enumerate(row):
-                            if c == "E":
-                                dx = (W0 - gx) if face_flip else gx
-                                pp.fillRect(dx * s, gy * s, s, s, tint)
-            for (ex, ey) in eyes:
-                bx, by = ex * s, ey * s
-                px = max(bx, min(bx + offx + (ew_x - pw) // 2, bx + ew_x - pw))
-                py = max(by, min(by + offy + (ew_y - pw) // 2, by + ew_y - pw))
-                pp.fillRect(px, py, pw, pw, pc)
-                if power:                  # white spark in the pupil core
-                    pp.fillRect(px + pw // 4, py + pw // 4,
-                                max(1, pw // 3), max(1, pw // 3),
-                                QColor("#f2ffff"))
-            if guarding or self.duck_gunner:
-                # ANGRY scowl: thick brow bars sitting ABOVE the eyes, inner
-                # ends dipping toward the nose (a hard \  / shape) without
-                # covering the pupils. Mirror-correct via eye x.
-                brow = QColor("#1e150e")
-                bw = sprites.EYE_W + 2          # a bit wider than the eye
-                xs = [ex for (ex, ey) in eyes]
-                left_ex = min(xs) if xs else 0
-                for (ex, ey) in eyes:
-                    is_left_eye = (ex == left_ex)
-                    for k in range(bw):
-                        # outer edge high, inner edge (toward nose) lower
-                        step = k if is_left_eye else (bw - 1 - k)
-                        bx = (ex - 1 + k) * s
-                        # base ~2 cells above the eye so brows sit on the brow
-                        # ridge, not on the eyeball
-                        by = int((ey - 1.9) * s) + step * (s * 2 // 3)
-                        pp.fillRect(bx, by, s, int(s * 1.25), brow)
-            pp.end()
-
-        jy = 0
+    def _art_frame(self, now):
+        """(pose, mirrored) for the new-style cat. Mirrored front poses swap
+        the tail side; side poses (walk/run) face right, so mirror = left."""
+        st = (self.state, self.glide_target is not None,
+              getattr(self, "_falling", False), self.dragging)
+        if st != getattr(self, "_art_st", None):
+            self._art_st, self._art_t0 = st, now
+        age = now - self._art_t0
+        moving = self.glide_target is not None and self.state != DRAG
+        if moving and getattr(self, "_parachute", False):
+            return "parachute", False
+        if self.state == DRAG or self.dragging or (
+                moving and getattr(self, "_falling", False)):
+            return "dangle", False
+        if moving or self.state == CHASE:
+            fast = (self.state == CHASE
+                    or getattr(self, "glide_speed", 1100) > 600)
+            sit_px = CAT_ART.sit_h * self._art_k() * self.grow
+            cyc, per = ((self._RUN, 1.09) if fast else (self._WALK, 0.54))
+            stride = max(8.0, per * sit_px)
+            i = int(getattr(self, "_move_dist", 0.0)
+                    / (stride / len(cyc))) % len(cyc)
+            return cyc[i], bool(self.flip)
+        if self.duck_gunner:
+            cur = QCursor.pos()
+            return "blaster", cur.x() < self.mapToGlobal(
+                self.cat_rect().center()).x()
+        if getattr(self, "cards_watching", False):
+            return "dealer", False
+        face = self._art_face_flip()
+        if self.state == DANCE:
+            if self._wearing_headphones():
+                return "headphones", face
+            return ("sit_a" if int(now / 0.24) % 2 else "sit_b"), face
+        if self.state == SLEEP:
+            if now < self.yawn_until:
+                return "yawn", False
+            if now - max(self._art_t0, self.yawn_until) < 0.45:
+                return "lie_mid", False
+            return "sleep", False
+        if self.state == STRETCH:
+            return ("stretch_mid" if age < 0.28 else "stretch"), False
+        if self.state == PEEK:
+            return "peek", False
+        if self.state in (KNEAD, OVERHEAT):
+            return ("type_a" if (self.mgr.inputs.key_count & 1)
+                    else "type_b"), face
+        if self.state == SCROLLPLAY:
+            return ("scroll_3", "scroll_2", "scroll_1",
+                    "scroll_2")[int(now / 0.14) % 4], False
+        if self.mgr.cfg["global"].get("guard_mode", False):
+            return "guard", self._guard_side() == 1
+        if now < self.groom_until:
+            return ("groom" if int(now / 0.36) % 2 else "groom_b"), face
         if now < self.jump_until:
-            t = (self.jump_until - now) / 1.2
-            jy = -int(abs(math.sin(t * math.pi * 3)) * 18)
-        if self.state == CHASE or self.glide_target is not None:
-            jy -= int(abs(math.sin(now * 11)) * max(4, self.scale))
+            if self.jump_until != getattr(self, "_art_jend", None):
+                self._art_jend, self._art_j0 = self.jump_until, now
+            dur = max(0.2, self.jump_until - self._art_j0)
+            f = (now - self._art_j0) / dur
+            return ("jump_1" if f < 0.18 else "jump_2" if f < 0.68
+                    else "jump_3" if f < 0.84 else "jump_4"), face
+        if now < self.blink_until:
+            if self.blink_until != getattr(self, "_art_bend", None):
+                self._art_bend, self._art_b0 = self.blink_until, now
+            f = (now - self._art_b0) / max(0.05, self.blink_until - self._art_b0)
+            return ("blink" if 0.25 <= f < 0.75 else "blink_half"), face
+        if self._wearing_headphones():
+            return "headphones", face
+        if self.state == THINK:
+            return "sit_a", face
+        return ("sit_b" if int(now / 0.36) % 11 == 0 else "sit_a"), face
 
+    def _art_gaze(self, now, k):
+        """Where the irises slide, in pixels of the k-scaled pose (eased)."""
+        mx, my = ART_EYE_MAX[0] * k, ART_EYE_MAX[1] * k
+        power = (self.index == 0
+                 and (self.mgr.ai_busy or self.mgr.guide_active
+                      or (self.mgr._ask_box is not None
+                          and self.mgr._ask_box.isVisible())))
+        if self.state == THINK and not power:
+            tx, ty = -mx * 0.7, -my
+        elif self.state == SCROLLPLAY:
+            tx, ty = -mx, my                       # down at the roll
+        elif self.mgr.cfg["global"].get("guard_mode", False):
+            left = self._guard_side() == 1
+            tx = (-1 if left else 1) * mx * 0.8 + math.sin(now * 1.7) * mx * 0.3
+            ty = my * 0.3
+        else:
+            cur = QCursor.pos()
+            c = self.mapToGlobal(self.cat_rect().center())
+            ang = math.atan2(cur.y() - c.y(), cur.x() - c.x())
+            f = min(1.0, self._dist_to_cursor(cur) / 260.0)
+            tx, ty = math.cos(ang) * f * mx, math.sin(ang) * f * my
+        gx, gy = getattr(self, "_art_gaze_xy", (0.0, 0.0))
+        gx += (tx - gx) * 0.22
+        gy += (ty - gy) * 0.22
+        self._art_gaze_xy = (gx, gy)
+        return gx, gy, power
+
+    def _art_head_rect(self):
+        """Petting zone: the head of whichever pose is showing."""
+        name, flip = getattr(self, "_art_shown", ("sit_a", False))
+        f = CAT_ART.frames.get(name) or CAT_ART.frames["sit_a"]
+        k = self._art_k() * self.grow
+        px, py = CAT_ART.place(name, flip)
+        x0, y0, x1, y1 = f["head"]
+        if flip:
+            x0, x1 = f["w"] - x1, f["w"] - x0
         r = self.cat_rect()
+        return QRect(int(r.left() + (px + x0) * k), int(r.top() + (py + y0) * k),
+                     int((x1 - x0) * k), int((y1 - y0) * k))
 
+    def _paint_art(self, p, now):
+        name, flip = self._art_frame(now)
+        if not CAT_ART.has(name):
+            name = "sit_a"
+        self._art_shown = (name, flip)
+        k = self._art_k()
+        g = self.grow
+        hot = self.state == OVERHEAT
+        img, eyes = CAT_ART.scaled(name, k, flip, hot)
+        if eyes:
+            gx, gy, power = self._art_gaze(now, k)
+            img = img.copy()
+            ip = QPainter(img)
+            for (x0, y0, mask, patch) in eyes:
+                eye = QImage(mask.size(), QImage.Format_ARGB32_Premultiplied)
+                eye.fill(Qt.transparent)
+                ep = QPainter(eye)
+                ep.drawImage(0, 0, mask)
+                ep.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                ep.fillRect(eye.rect(), QColor(*ART_SCLERA))
+                ep.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+                ep.drawImage(QPointF(gx, gy), patch)
+                if power:                       # all-seeing blue glow
+                    pulse = 0.45 + 0.25 * math.sin(now * 6.0)
+                    glow = QColor("#3ec8ff")
+                    glow.setAlphaF(max(0.0, min(1.0, pulse)))
+                    ep.fillRect(eye.rect(), glow)
+                ep.end()
+                ip.drawImage(x0, y0, eye)
+            ip.end()
+        f = CAT_ART.frames[name]
+        px, py = CAT_ART.place(name, flip)
+        r = self.cat_rect()
+        w, h = img.width() * g, img.height() * g
+        x = r.left() + px * k * g
+        y = r.top() + py * k * g
+        hanging = name == "dangle" and (self.dragging or self.state == DRAG)
+        if hanging:
+            y = r.top() + 6 * k * g               # hang from the raised paws
+        anchor = f["w"] - 1 - f["cx"] if flip else f["cx"]
+        cx = x + anchor * k * g                   # the pose's centre line
+        bottom = y + h                            # feet on the floor line
+        sit_like = name in ("sit_a", "sit_b", "headphones", "guard",
+                            "dealer", "blaster", "type_a", "type_b",
+                            "scroll_1", "scroll_2", "scroll_3", "sleep")
+        if sit_like and self.state != DANCE:
+            # breathing: a touch taller and narrower, feet planted
+            amp = 0.02 if name == "sleep" else 0.012
+            b = math.sin(now * 2 * math.pi / 3.2)
+            h *= 1 + amp * b
+            w *= 1 - amp * 0.5 * b
+        if self.mochi > 1.02:                     # mochi: sag from the paws
+            h *= self.mochi
+            w /= self.mochi ** 0.5
+        elif self.state == DANCE:                 # groove: bounce + sway
+            sq = 0.955 + 0.045 * math.sin(now * 2 * math.pi * 1.9)
+            h *= sq
+            w *= 1.0 + 0.05 * (1.0 - sq)
+            cx += math.sin(now * 2 * math.pi * 0.95) * self.scale * 0.8
+        if not hanging:
+            y = bottom - h
+        lift = 0.0
+        if name in self._RUN:                     # small bob while running
+            ph = getattr(self, "_move_dist", 0.0) / max(
+                1.0, 1.09 * CAT_ART.sit_h * k * g) * 4 * math.pi
+            lift = abs(math.sin(ph)) * 10 * k * g
+        if name == "jump_2":                      # airborne: up and down
+            j0 = getattr(self, "_art_j0", now)
+            fj = (now - j0) / max(0.2, self.jump_until - j0)
+            lift = math.sin(max(0.0, min(1.0, (fj - 0.18) / 0.5))
+                            * math.pi) * 45 * k * g
+        y -= lift
+        # never poke out of the window top: shrink (feet planted) instead
+        if y < 2 and h > 0 and not hanging:
+            fit = max(0.4, (y + h - 2) / h)
+            if fit < 1.0:
+                bot = y + h
+                w, h = w * fit, h * fit
+                y = bot - h
+        x = cx - w * (anchor / max(1, f["w"]))
         p.save()
         tilt = 0.0
         if self.wobble > 0.5:
             tilt += math.sin(now * 18) * self.wobble
-        if getattr(self, "_parachute", False) and self.glide_target is not None:
-            # ☂ gentle pendulum swing under the canopy
-            tilt += math.sin(now * 2.0) * 6.0
-        elif self.state == CHASE or self.glide_target is not None:
-            tilt += -9.0 if self.flip else 9.0
+        if name == "parachute":                   # gentle pendulum swing
+            tilt += math.sin(now * 2.0) * 5.0
         if abs(tilt) > 0.3:
-            p.translate(r.center())
+            pc = QPointF(x + w / 2, y + (h * 0.1 if name == "parachute"
+                                         else h / 2))
+            p.translate(pc)
             p.rotate(tilt)
-            p.translate(-r.center())
-        tw_, th_ = r.width(), r.height()
-        tx, ty = r.left(), r.top() + jy
-        if self.mochi > 1.02:                # mochi: sag down from the paws
-            m = self.mochi
-            th_ = int(r.height() * m)
-            tw_ = int(r.width() / (m ** 0.5))
-            tx = r.center().x() - tw_ // 2
-            ty = r.top() + jy
-        elif self.state == DANCE:            # groove: bounce + sway
-            ph = math.sin(time.time() * 2 * math.pi * 1.9)
-            th_ = int(r.height() * (0.955 + 0.045 * ph))
-            tw_ = int(r.width() * (1.0 + 0.05 * (1.0 - th_ / r.height())))
-            tx = r.center().x() - tw_ // 2 \
-                + int(math.sin(time.time() * 2 * math.pi * 0.95) * s * 0.8)
-            ty = r.top() + jy + (r.height() - th_)
-        elif self.state == STRETCH:          # reach up: taller, feet planted
-            th_ = int(r.height() * 1.14)
-            tw_ = int(r.width() * 0.96)
-            tx = r.center().x() - tw_ // 2
-            ty = r.top() + jy + (r.height() - th_)
-        # ⚡ SUPER CAT aura (duck-hunt 15-streak): a big Super-Saiyan-Blue
-        # "gas fire" — upward-licking electric-blue flame tongues, white-hot
-        # at the base fading to blue at the tips, taller in the middle so the
-        # fire peaks over the cat's head, with white embers sparkling upward
-        # and the odd electric crackle. Roots at the feet and fills the whole
-        # (enlarged) window; every point is clamped inside it, so nothing gets
-        # cut off. The window is grown while super is active (see _set_aura_pad).
-        if self.duck_gunner and getattr(self, "duck_super", False):
+            p.translate(-pc)
+        self._draw_super_aura(p, int(x), int(y), int(w), int(h))
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawImage(QRectF(x, y, w, h), img)
+        sx, sy = w / max(1, f["w"]), h / max(1, f["h"])
+        if name.startswith("scroll_") and "strip" in f:
+            self._paint_art_paper(p, now, f, flip, x, y, sx, sy)
+        if name == "guard" and "lens" in f:       # beam origin for the torch
+            lx, ly = f["lens"]
+            if flip:
+                lx = f["w"] - 1 - lx
+            self._torch_px = (int(x + lx * sx), int(y + ly * sy))
+        else:
+            self._torch_px = None
+        p.restore()
+
+    def _paint_art_paper(self, p, now, f, flip, x, y, sx, sy):
+        """The paper strip keeps unspooling below the drawn one as you
+        scroll: same white, soft shade, perforations and a torn end."""
+        x0, x1, yb = f["strip"]
+        if flip:
+            x0, x1 = f["w"] - x1, f["w"] - x0
+        left, right = x + x0 * sx, x + x1 * sx
+        top = y + yb * sy - 1
+        extra = min(int(self.mgr.inputs.scroll_accum) * 2,
+                    self.height() - top - 6)
+        if extra <= 2:
+            return
+        sway = math.sin(now * 2.2) * min(3.0, sx * 6)
+        wd = right - left
+        edge = QColor("#4c3a2c")
+        paper = QColor("#fbfaf5")
+        shade = QColor("#e6dfd0")
+        seg = max(6.0, wd * 0.9)
+        p.setPen(Qt.NoPen)
+        yy, i = top, 0
+        while yy < top + extra:
+            hh = min(seg, top + extra - yy)
+            off = sway * (yy - top) / max(extra, 1)
+            p.fillRect(QRectF(left - 1.5 + off, yy, wd + 3, hh), edge)
+            p.fillRect(QRectF(left + off, yy, wd, hh), paper)
+            p.fillRect(QRectF(right - wd * 0.18 + off, yy, wd * 0.18, hh), shade)
+            if i > 0:
+                p.fillRect(QRectF(left + wd * 0.1 + off, yy, wd * 0.8, 1), shade)
+            yy += seg
+            i += 1
+        endy = top + extra
+        off = sway
+        tooth = max(2.0, wd / 6)
+        tx_, kk = left + off, 0
+        while tx_ < right + off:
+            th = tooth if kk % 2 == 0 else tooth * 1.8
+            p.fillRect(QRectF(tx_, endy, tooth, th), edge)
+            p.fillRect(QRectF(tx_, endy, tooth, max(1.0, th - 1.5)),
+                       paper if kk % 2 else shade)
+            tx_ += tooth
+            kk += 1
+
+    def _draw_super_aura(self, p, tx, ty, tw_, th_):
+        """⚡ SUPER CAT flame aura behind the sprite box (tx, ty, tw_, th_)."""
+        if not (self.duck_gunner and getattr(self, "duck_super", False)):
+            return
+        if True:
             nowt = time.time()
             W, Hh = self.width(), self.height()
             cxa = tx + tw_ // 2
@@ -7712,112 +8050,340 @@ class CatWindow(QWidget):
                     zx, zy = nx, ny
                 p.setPen(Qt.NoPen)
             p.restore()
-        p.drawImage(QRect(tx, ty, tw_, th_), img)
-        # 🎩 dealer costume — INSIDE the save/restore, so the hat and moustache
-        # rotate with the wobble tilt exactly like the sprite they sit on.
-        if getattr(self, "cards_watching", False):
-            self._draw_dealer_props(p, tx, ty, tw_, th_)
-        p.restore()
 
-        # 🔫 duck-hunt blaster: drawn in screen space, pivoting at the cat's
-        # paw and pointing at the cursor (where you're about to shoot).
-        if self.duck_gunner:
-            cur = QCursor.pos()
-            paw = self.mapToGlobal(self.cat_rect().center())
-            paw_local = self.cat_rect().center()
-            ang = math.atan2(cur.y() - paw.y(), cur.x() - paw.x())
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        now = time.time()
+        s = self.scale
+
+        if self._new_art():
+            r = self.cat_rect()
+            self._paint_art(p, now)
+        else:
+            name = self._frame_name()
+            hot = (self.state == OVERHEAT)
+            # face the CENTER of the screen while typing AND while just standing
+            # around (idle/thinking): cat on the right half looks left, cat on
+            # the left half looks right (art faces left by default, so flip when
+            # the cat is on the LEFT half). Only while standing still — a cat
+            # mid-walk would visibly pop-flip crossing the middle — and never on
+            # guard duty (the helmet/flashlight overlays aren't mirrored).
+            face_flip = False
+            flip_state = (self.state in (KNEAD, OVERHEAT)
+                          or (self.state in (IDLE, THINK)
+                              and self.glide_target is None
+                              and not self.dragging
+                              and not self.mgr.cfg["global"].get(
+                                  "guard_mode", False)))
+            if flip_state:
+                scr = (self.screen() or QGuiApplication.primaryScreen()).geometry()
+                cat_cx = self.x() + self.width() // 2
+                screen_mid = (scr.left() + scr.right()) // 2
+                face_flip = cat_cx < screen_mid       # left half → face right
+            img = self._frame_image(name, face_flip, hot).copy()
+
+            # headphones: music app playing = worn while dancing; browser
+            # audio = worn quietly on whatever the cat is doing
+            wearing = (self.gcfg.get("dance_music", True)
+                       and self.mgr.music_mode in ("listen", "dance")
+                       and not self.mgr.cfg["global"].get("guard_mode", False)
+                       and self.mgr._duck_game is None)
+            if wearing:
+                hp = QPainter(img)
+                dkc = QColor("#2a2a33")
+                ltc = QColor("#7d7d94")
+                whc = QColor("#ffffff")           # matches the cat-body outline
+                # NOTE: the base sprite is never mirrored (facing is shown by
+                # the run tilt), so the headset must not mirror either
+                dcells, lcells = self._headset_cells(name)
+                if face_flip:                      # frame is mirrored → mirror cups
+                    W0 = sprites.GRID_W - 1
+                    dcells = [(W0 - hx, hy) for (hx, hy) in dcells]
+                    lcells = [(W0 - hx, hy) for (hx, hy) in lcells]
+                # white outline ONLY on the small outer edge of each cup (the bit
+                # that sticks out into the background) — never the band. The band
+                # is a short 2-cell-tall arc; the cups are tall (4-5 cell) vertical
+                # runs, so we outline only cells that sit in a tall column.
+                solid = set(dcells) | set(lcells)
+                W, H = sprites.GRID_W, sprites.GRID_H
+                col_h = {}
+                for (hx, hy) in dcells:
+                    col_h[hx] = col_h.get(hx, 0) + 1
+                xs = [x for x, _ in dcells]
+                midx = (min(xs) + max(xs)) / 2.0 if xs else W / 2.0
+                halo = set()
+                for (hx, hy) in dcells:
+                    if col_h.get(hx, 0) < 4:
+                        continue                 # band cell -> no outline
+                    out = -1 if hx < midx else 1
+                    if (hx + out, hy) in solid:
+                        continue                 # inner column -> not an edge
+                    for nb in ((hx + out, hy),           # outer face
+                               (hx, hy - 1), (hx, hy + 1),        # top/bottom cap
+                               (hx + out, hy - 1), (hx + out, hy + 1)):  # corners
+                        if nb not in solid and 0 <= nb[0] < W and 0 <= nb[1] < H:
+                            halo.add(nb)
+                # no outline in the typing/kneading (side) poses — it caused
+                # rendering trouble there; just draw the cups cleanly
+                if not name.startswith(("type_", "knead_")):
+                    for (hx, hy) in halo:
+                        hp.fillRect(hx * s, hy * s, s, s, whc)
+                for (hx, hy) in dcells:
+                    hp.fillRect(hx * s, hy * s, s, s, dkc)
+                for (hx, hy) in lcells:
+                    hp.fillRect(hx * s, hy * s, s, s, ltc)
+                hp.end()
+
+            # guard mode: tactical helmet on the head + flashlight in paw
+            if self.mgr.cfg["global"].get("guard_mode", False):
+                gp = QPainter(img)
+                self._draw_helmet(gp, name, s)
+                self._draw_flashlight(gp, name, s)
+                gp.end()
+
+            eyes = sprites.EYE_CELLS.get(name)
+            if eyes:
+                if face_flip:                      # frame mirrored → mirror eyes
+                    W0 = sprites.GRID_W - 1
+                    eyes = [(W0 - sprites.EYE_W + 1 - ex, ey) for (ex, ey) in eyes]
+                guarding = self.mgr.cfg["global"].get("guard_mode", False)
+                power = (self.index == 0
+                         and (self.mgr.ai_busy
+                              or self.mgr.guide_active
+                              or (self.mgr._ask_box is not None
+                                  and self.mgr._ask_box.isVisible())))
+                if self.state == THINK and not power:
+                    offx, offy = -s // 3, -s // 2
+                elif self.state == SCROLLPLAY:
+                    offx, offy = -(s * 3) // 4, (s * 3) // 4
+                elif guarding:
+                    # patrol gaze: look toward the side the torch points,
+                    # with a slow scanning drift
+                    left_side = self._guard_side() == 1
+                    drift = math.sin(now * 1.7) * (s * 0.3)
+                    offx = int((-1 if left_side else 1) * (s * 0.7) + drift)
+                    offy = s // 4
+                else:
+                    cur = QCursor.pos()
+                    c = self.mapToGlobal(self.cat_rect().center())
+                    ang = math.atan2(cur.y() - c.y(), cur.x() - c.x())
+                    f = min(1.0, self._dist_to_cursor(cur) / 300)
+                    offx = int(round(math.cos(ang) * f * (s * 0.75)))
+                    offy = int(round(math.sin(ang) * f * (s * 0.75)))
+                pal = (sprites.OVERHEAT_PALETTE if self.state == OVERHEAT
+                       else self.palette())
+                pc = QColor(pal["P"])
+                ew_x, ew_y = sprites.EYE_W * s, sprites.EYE_H * s
+                pw = 2 * s                     # pupil size (px)
+                pp = QPainter(img)
+                if power:
+                    # all-seeing mode: glowing blue eyes while the brain works
+                    pc = QColor("#3ec8ff")
+                    pulse = 0.38 + 0.26 * math.sin(now * 6.0)
+                    halo = QColor("#56d9ff")
+                    halo.setAlphaF(max(0.0, min(1.0, pulse)))
+                    pp.setPen(Qt.NoPen)
+                    pp.setBrush(halo)
+                    grid = sprites.FRAMES.get(name)
+                    tint = QColor("#b8ecff")
+                    for (ex, ey) in eyes:
+                        cxp = ex * s + ew_x / 2.0
+                        cyp = ey * s + ew_y / 2.0
+                        pp.drawEllipse(QPointF(cxp, cyp),
+                                       ew_x * 1.15, ew_y * 1.15)
+                    if grid:
+                        W0 = sprites.GRID_W - 1
+                        for gy, row in enumerate(grid):
+                            for gx, c in enumerate(row):
+                                if c == "E":
+                                    dx = (W0 - gx) if face_flip else gx
+                                    pp.fillRect(dx * s, gy * s, s, s, tint)
+                for (ex, ey) in eyes:
+                    bx, by = ex * s, ey * s
+                    px = max(bx, min(bx + offx + (ew_x - pw) // 2, bx + ew_x - pw))
+                    py = max(by, min(by + offy + (ew_y - pw) // 2, by + ew_y - pw))
+                    pp.fillRect(px, py, pw, pw, pc)
+                    if power:                  # white spark in the pupil core
+                        pp.fillRect(px + pw // 4, py + pw // 4,
+                                    max(1, pw // 3), max(1, pw // 3),
+                                    QColor("#f2ffff"))
+                if guarding or self.duck_gunner:
+                    # ANGRY scowl: thick brow bars sitting ABOVE the eyes, inner
+                    # ends dipping toward the nose (a hard \  / shape) without
+                    # covering the pupils. Mirror-correct via eye x.
+                    brow = QColor("#1e150e")
+                    bw = sprites.EYE_W + 2          # a bit wider than the eye
+                    xs = [ex for (ex, ey) in eyes]
+                    left_ex = min(xs) if xs else 0
+                    for (ex, ey) in eyes:
+                        is_left_eye = (ex == left_ex)
+                        for k in range(bw):
+                            # outer edge high, inner edge (toward nose) lower
+                            step = k if is_left_eye else (bw - 1 - k)
+                            bx = (ex - 1 + k) * s
+                            # base ~2 cells above the eye so brows sit on the brow
+                            # ridge, not on the eyeball
+                            by = int((ey - 1.9) * s) + step * (s * 2 // 3)
+                            pp.fillRect(bx, by, s, int(s * 1.25), brow)
+                pp.end()
+
+            jy = 0
+            if now < self.jump_until:
+                t = (self.jump_until - now) / 1.2
+                jy = -int(abs(math.sin(t * math.pi * 3)) * 18)
+            if self.state == CHASE or self.glide_target is not None:
+                jy -= int(abs(math.sin(now * 11)) * max(4, self.scale))
+
+            r = self.cat_rect()
+
             p.save()
-            # pivot well out to the RIGHT of the body so the gun is clearly
-            # in front of the cat, not overlapping it
-            p.translate(paw_local.x() + int(s * 7.5),
-                        paw_local.y() + int(s * 2.5))
-            p.rotate(math.degrees(ang))
-            gun = QColor("#3a3f47")
-            barrel = QColor("#2a2e34")
-            tip = QColor("#e8912e")
-            # body sits at the pivot; barrel extends along +x (toward cursor)
-            p.fillRect(-s * 2, -s, s * 4, s * 2, gun)            # body
-            p.fillRect(s * 2, -(s // 2), s * 6, s, barrel)       # barrel
-            p.fillRect(s * 8, -(s // 2), s, s, tip)              # muzzle
-            p.fillRect(-s, s, s * 2, int(s * 1.8), gun)          # grip
+            tilt = 0.0
+            if self.wobble > 0.5:
+                tilt += math.sin(now * 18) * self.wobble
+            if getattr(self, "_parachute", False) and self.glide_target is not None:
+                # ☂ gentle pendulum swing under the canopy
+                tilt += math.sin(now * 2.0) * 6.0
+            elif self.state == CHASE or self.glide_target is not None:
+                tilt += -9.0 if self.flip else 9.0
+            if abs(tilt) > 0.3:
+                p.translate(r.center())
+                p.rotate(tilt)
+                p.translate(-r.center())
+            tw_, th_ = r.width(), r.height()
+            tx, ty = r.left(), r.top() + jy
+            if self.mochi > 1.02:                # mochi: sag down from the paws
+                m = self.mochi
+                th_ = int(r.height() * m)
+                tw_ = int(r.width() / (m ** 0.5))
+                tx = r.center().x() - tw_ // 2
+                ty = r.top() + jy
+            elif self.state == DANCE:            # groove: bounce + sway
+                ph = math.sin(time.time() * 2 * math.pi * 1.9)
+                th_ = int(r.height() * (0.955 + 0.045 * ph))
+                tw_ = int(r.width() * (1.0 + 0.05 * (1.0 - th_ / r.height())))
+                tx = r.center().x() - tw_ // 2 \
+                    + int(math.sin(time.time() * 2 * math.pi * 0.95) * s * 0.8)
+                ty = r.top() + jy + (r.height() - th_)
+            elif self.state == STRETCH:          # reach up: taller, feet planted
+                th_ = int(r.height() * 1.14)
+                tw_ = int(r.width() * 0.96)
+                tx = r.center().x() - tw_ // 2
+                ty = r.top() + jy + (r.height() - th_)
+            # ⚡ SUPER CAT aura (duck-hunt 15-streak): a big Super-Saiyan-Blue
+            # "gas fire" — upward-licking electric-blue flame tongues, white-hot
+            # at the base fading to blue at the tips, taller in the middle so the
+            # fire peaks over the cat's head, with white embers sparkling upward
+            # and the odd electric crackle. Roots at the feet and fills the whole
+            # (enlarged) window; every point is clamped inside it, so nothing gets
+            # cut off. The window is grown while super is active (see _set_aura_pad).
+            self._draw_super_aura(p, tx, ty, tw_, th_)
+            p.drawImage(QRect(tx, ty, tw_, th_), img)
+            # 🎩 dealer costume — INSIDE the save/restore, so the hat and moustache
+            # rotate with the wobble tilt exactly like the sprite they sit on.
+            if getattr(self, "cards_watching", False):
+                self._draw_dealer_props(p, tx, ty, tw_, th_)
             p.restore()
 
-        # ☂ parachute canopy: drawn level (unrotated) above the cat, so the
-        # cat pendulums beneath it. Drawn AFTER restore so the swing tilt
-        # doesn't rotate the canopy.
-        if getattr(self, "_parachute", False) and self.glide_target is not None:
-            self._draw_parachute(p, now)
+            # 🔫 duck-hunt blaster: drawn in screen space, pivoting at the cat's
+            # paw and pointing at the cursor (where you're about to shoot).
+            if self.duck_gunner:
+                cur = QCursor.pos()
+                paw = self.mapToGlobal(self.cat_rect().center())
+                paw_local = self.cat_rect().center()
+                ang = math.atan2(cur.y() - paw.y(), cur.x() - paw.x())
+                p.save()
+                # pivot well out to the RIGHT of the body so the gun is clearly
+                # in front of the cat, not overlapping it
+                p.translate(paw_local.x() + int(s * 7.5),
+                            paw_local.y() + int(s * 2.5))
+                p.rotate(math.degrees(ang))
+                gun = QColor("#3a3f47")
+                barrel = QColor("#2a2e34")
+                tip = QColor("#e8912e")
+                # body sits at the pivot; barrel extends along +x (toward cursor)
+                p.fillRect(-s * 2, -s, s * 4, s * 2, gun)            # body
+                p.fillRect(s * 2, -(s // 2), s * 6, s, barrel)       # barrel
+                p.fillRect(s * 8, -(s // 2), s, s, tip)              # muzzle
+                p.fillRect(-s, s, s * 2, int(s * 1.8), gun)          # grip
+                p.restore()
 
-        # paper roll + unrolling strip — chunky pixel-art style, ON TOP
-        if self.state == SCROLLPLAY:
-            rx, ry = sprites.SCROLL_ROLL
-            cx = r.left() + int((rx + 1.4) * s * self.grow)
-            cy = r.top() + int((ry - 2.6) * s * self.grow)
-            rr = int(s * 2.4)
-            px = max(2, s // 2)              # paper "pixel" size
-            paper = QColor("#fbfaf5")
-            shade = QColor("#e3ddcf")
-            edge = QColor("#4c463e")
-            core = QColor("#b8b0a0")
-            hole = QColor("#8d8577")
-            p.setRenderHint(QPainter.Antialiasing, False)
-            p.setPen(Qt.NoPen)
-            w2 = int(s * 1.8)
-            ln = min(int(self.mgr.inputs.scroll_accum) * 2 + 5 * s,
-                     self.height() - cy - rr - 6)
-            sway = math.sin(now * 2.2) * min(3.0, s * 0.4)
-            top = cy + rr - px               # strip starts under the roll
-            if ln > px * 2:
-                seg_h = px * 3               # TP squares
-                y = top
-                i = 0
-                while y < top + ln:
-                    h = min(seg_h, top + ln - y)
-                    off = int(sway * (y - top) / max(ln, 1) * 2)
-                    # outline block then paper block inside = crisp border
-                    p.fillRect(cx - w2 - px + off, y, (w2 + px) * 2, h,
-                               edge)
-                    p.fillRect(cx - w2 + off, y, w2 * 2, h, paper)
-                    # right-side shading strip for depth
-                    p.fillRect(cx + w2 - px + off, y, px, h, shade)
-                    # perforation dashes between squares
-                    if i > 0:
-                        for dx in range(-w2 + px, w2 - px, px * 2):
-                            p.fillRect(cx + dx + off, y, px,
-                                       max(1, px // 2), shade)
-                    y += seg_h
-                    i += 1
-                # torn end: staggered pixel teeth
-                endy = top + ln
-                off = int(sway * 2)
-                tooth = px
-                tx = cx - w2 + off
-                k = 0
-                while tx < cx + w2 + off:
-                    th = tooth if (k % 2 == 0) else tooth * 2
-                    p.fillRect(int(tx), endy, tooth, th, edge)
-                    p.fillRect(int(tx), endy, tooth, max(1, th - px // 2),
-                               paper if k % 2 else shade)
-                    tx += tooth
-                    k += 1
-            # the roll: pixel cylinder with outline, sheet wrap + core
-            p.fillRect(cx - rr - px, cy - rr - px, (rr + px) * 2,
-                       (rr + px) * 2, edge)
-            p.fillRect(cx - rr, cy - rr, rr * 2, rr * 2, paper)
-            p.fillRect(cx + rr - px * 2, cy - rr, px * 2, rr * 2, shade)
-            # winding line: the sheet's outer edge on the roll
-            p.fillRect(cx - rr, cy + rr - px * 2, rr * 2, px, shade)
-            # core hole
-            ch = max(px * 2, rr // 2)
-            p.fillRect(cx - ch // 1 + ch // 2 - ch // 2, cy - ch // 2,
-                       ch, ch, core)
-            p.fillRect(cx - ch // 4, cy - ch // 4, ch // 2, ch // 2, hole)
-            # spinning tick so the roll visibly turns as you scroll
-            ang = self.mgr.inputs.scroll_accum * 0.5 + now * 1.2
-            mx = cx + int(math.cos(ang) * (rr - px * 1.5))
-            my = cy + int(math.sin(ang) * (rr - px * 1.5))
-            p.fillRect(mx - px // 2, my - px // 2, px, px, shade)
-            p.setRenderHint(QPainter.Antialiasing, True)
+            # ☂ parachute canopy: drawn level (unrotated) above the cat, so the
+            # cat pendulums beneath it. Drawn AFTER restore so the swing tilt
+            # doesn't rotate the canopy.
+            if getattr(self, "_parachute", False) and self.glide_target is not None:
+                self._draw_parachute(p, now)
+
+            # paper roll + unrolling strip — chunky pixel-art style, ON TOP
+            if self.state == SCROLLPLAY:
+                rx, ry = sprites.SCROLL_ROLL
+                cx = r.left() + int((rx + 1.4) * s * self.grow)
+                cy = r.top() + int((ry - 2.6) * s * self.grow)
+                rr = int(s * 2.4)
+                px = max(2, s // 2)              # paper "pixel" size
+                paper = QColor("#fbfaf5")
+                shade = QColor("#e3ddcf")
+                edge = QColor("#4c463e")
+                core = QColor("#b8b0a0")
+                hole = QColor("#8d8577")
+                p.setRenderHint(QPainter.Antialiasing, False)
+                p.setPen(Qt.NoPen)
+                w2 = int(s * 1.8)
+                ln = min(int(self.mgr.inputs.scroll_accum) * 2 + 5 * s,
+                         self.height() - cy - rr - 6)
+                sway = math.sin(now * 2.2) * min(3.0, s * 0.4)
+                top = cy + rr - px               # strip starts under the roll
+                if ln > px * 2:
+                    seg_h = px * 3               # TP squares
+                    y = top
+                    i = 0
+                    while y < top + ln:
+                        h = min(seg_h, top + ln - y)
+                        off = int(sway * (y - top) / max(ln, 1) * 2)
+                        # outline block then paper block inside = crisp border
+                        p.fillRect(cx - w2 - px + off, y, (w2 + px) * 2, h,
+                                   edge)
+                        p.fillRect(cx - w2 + off, y, w2 * 2, h, paper)
+                        # right-side shading strip for depth
+                        p.fillRect(cx + w2 - px + off, y, px, h, shade)
+                        # perforation dashes between squares
+                        if i > 0:
+                            for dx in range(-w2 + px, w2 - px, px * 2):
+                                p.fillRect(cx + dx + off, y, px,
+                                           max(1, px // 2), shade)
+                        y += seg_h
+                        i += 1
+                    # torn end: staggered pixel teeth
+                    endy = top + ln
+                    off = int(sway * 2)
+                    tooth = px
+                    tx = cx - w2 + off
+                    k = 0
+                    while tx < cx + w2 + off:
+                        th = tooth if (k % 2 == 0) else tooth * 2
+                        p.fillRect(int(tx), endy, tooth, th, edge)
+                        p.fillRect(int(tx), endy, tooth, max(1, th - px // 2),
+                                   paper if k % 2 else shade)
+                        tx += tooth
+                        k += 1
+                # the roll: pixel cylinder with outline, sheet wrap + core
+                p.fillRect(cx - rr - px, cy - rr - px, (rr + px) * 2,
+                           (rr + px) * 2, edge)
+                p.fillRect(cx - rr, cy - rr, rr * 2, rr * 2, paper)
+                p.fillRect(cx + rr - px * 2, cy - rr, px * 2, rr * 2, shade)
+                # winding line: the sheet's outer edge on the roll
+                p.fillRect(cx - rr, cy + rr - px * 2, rr * 2, px, shade)
+                # core hole
+                ch = max(px * 2, rr // 2)
+                p.fillRect(cx - ch // 1 + ch // 2 - ch // 2, cy - ch // 2,
+                           ch, ch, core)
+                p.fillRect(cx - ch // 4, cy - ch // 4, ch // 2, ch // 2, hole)
+                # spinning tick so the roll visibly turns as you scroll
+                ang = self.mgr.inputs.scroll_accum * 0.5 + now * 1.2
+                mx = cx + int(math.cos(ang) * (rr - px * 1.5))
+                my = cy + int(math.sin(ang) * (rr - px * 1.5))
+                p.fillRect(mx - px // 2, my - px // 2, px, px, shade)
+                p.setRenderHint(QPainter.Antialiasing, True)
 
         # thinking face: thought dots drifting above the head
         if self.state == THINK:
@@ -7937,6 +8503,8 @@ def main():
     ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sondercat_gray.ico")
     if os.path.exists(ico):
         app.setWindowIcon(QIcon(ico))
+    global CAT_ART
+    CAT_ART = CatArt.load()      # None -> classic cat (and self-heal fetches it)
     mgr = Manager(app)
     if PLATFORM_NOTE == "wayland":
         mgr.say_primary("Pure Wayland session: some tricks are limited — "
