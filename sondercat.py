@@ -8100,6 +8100,26 @@ class CatWindow(QWidget):
         if self.state == DRAG or self.dragging or (
                 moving and getattr(self, "_falling", False)):
             return "dangle", False
+        # mostly-vertical trips (up to a window, down to the floor) use the
+        # jump poses: airborne on the way, then a landing when it arrives
+        vert = False
+        if moving:
+            gdx = self.glide_target.x() - self.x()
+            gdy = self.glide_target.y() - self.y()
+            vert = ((abs(gdy) > 1.2 * abs(gdx) and abs(gdy) > 12)
+                    or getattr(self, "_art_vert", None) is not None)
+            if vert:
+                self._art_vert = (now, gdx)
+        elif getattr(self, "_art_vert", None):
+            t_end, _dx = self._art_vert
+            self._art_vert = None
+            if now - t_end < 0.25:              # just arrived from a jump
+                self._art_land = now
+        if vert:
+            return "jump_2", gdx < 0
+        land = getattr(self, "_art_land", 0.0)
+        if now - land < 0.42 and not moving and self.state != DRAG:
+            return ("jump_3" if now - land < 0.18 else "jump_4"), False
         if moving or self.state == CHASE:
             fast = (self.state == CHASE
                     or getattr(self, "glide_speed", 1100) > 600)
