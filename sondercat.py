@@ -5526,6 +5526,9 @@ class SettingsWindow(QWidget):
         self.nav = QListWidget()
         self.nav.setFixedWidth(210)
         self.nav.currentRowChanged.connect(self._show_section)
+        # clicking the row that is already current must still open it
+        self.nav.itemClicked.connect(
+            lambda it: self._show_section(self.nav.row(it)))
         body.addWidget(self.nav)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -5574,6 +5577,26 @@ class SettingsWindow(QWidget):
     def _clean(text):
         return text.replace("&", "").strip()
 
+    def _collect(self, cat):
+        """Fresh menu -> sections. Done every time a section is shown, so
+        a page never points at menu items that were rebuilt meanwhile."""
+        old = self._menu
+        self._menu = cat.build_menu()
+        if old is not None:
+            old.deleteLater()
+        sections = []
+        general = []
+        for a in self._menu.actions():
+            if a.isSeparator():
+                continue
+            if a.menu() is not None:
+                sections.append((self._clean(a.text()), a.menu().actions()))
+            elif not a.text().startswith(("Quit", "Settings window")):
+                general.append(a)
+        if general:
+            sections.insert(0, ("General 🐾", general))
+        return sections
+
     def rebuild(self):
         cat = self._cat()
         if cat is None:
@@ -5581,21 +5604,7 @@ class SettingsWindow(QWidget):
         self._fill_cat_pick()
         cat = self._cat()
         self._fill_pic(cat)
-        old = self._menu
-        self._menu = cat.build_menu()
-        if old is not None:
-            old.deleteLater()
-        self._sections = []
-        general = []
-        for a in self._menu.actions():
-            if a.isSeparator():
-                continue
-            if a.menu() is not None:
-                self._sections.append((self._clean(a.text()), a.menu().actions()))
-            elif not a.text().startswith(("Quit", "Settings window")):
-                general.append(a)
-        if general:
-            self._sections.insert(0, ("General 🐾", general))
+        self._sections = self._collect(cat)
         self.nav.blockSignals(True)
         self.nav.clear()
         for title, _acts in self._sections:
@@ -5609,12 +5618,43 @@ class SettingsWindow(QWidget):
         if row < 0 or row >= len(getattr(self, "_sections", [])):
             return
         self._section = row
+        title = self._sections[row][0]
+        try:
+            cat = self._cat()
+            fresh = dict(self._collect(cat)) if cat is not None else {}
+            acts = fresh.get(title, self._sections[row][1])
+            self._build_page(title, acts)
+        except Exception:
+            err = traceback.format_exc()
+            for path in (ERROR_LOG, os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "settings_error.log")):
+                try:
+                    with open(path, "a", encoding="utf-8") as fh:
+                        fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                                 f"settings page {title!r}\n{err}\n")
+                except Exception:
+                    pass
+            page = QWidget()
+            page.setObjectName("page")
+            lay = QVBoxLayout(page)
+            hl = self._QLabel(title)
+            hl.setObjectName("title")
+            lay.addWidget(hl)
+            msg = self._QLabel("This page couldn't load. Use the right-click "
+                               "menu for it for now (the error was saved).")
+            msg.setObjectName("sub")
+            msg.setWordWrap(True)
+            lay.addWidget(msg)
+            lay.addStretch(1)
+            self.scroll.setWidget(page)
+
+    def _build_page(self, title, acts):
         page = QWidget()
         page.setObjectName("page")
         lay = QVBoxLayout(page)
         lay.setContentsMargins(4, 0, 8, 8)
         lay.setSpacing(4)
-        title, acts = self._sections[row]
         hl = self._QLabel(title)
         hl.setObjectName("title")
         lay.addWidget(hl)
