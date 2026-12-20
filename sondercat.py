@@ -8067,6 +8067,8 @@ class CatWindow(QWidget):
     _RUN = ["run_1", "runm_1", "run_2", "runm_2",
             "run_3", "runm_3", "run_4", "runm_4"]
     _WALK = ["walk_1", "walk_2", "walk_3", "walk_4", "walk_5", "walk_6"]
+    _WALKU = ["walku_1", "walku_2", "walku_3", "walku_4", "walku_5", "walku_6"]
+    _WALKD = ["walkd_1", "walkd_2", "walkd_3", "walkd_4", "walkd_5", "walkd_6"]
 
     def _wearing_headphones(self):
         return (self.gcfg.get("dance_music", True)
@@ -8109,6 +8111,8 @@ class CatWindow(QWidget):
         vx = (self.x() - px_) / dt_
         vy = (self.y() - py_) / dt_
         self._art_pos = (self.x(), self.y(), now)
+        if math.hypot(vx, vy) > 4000:           # a teleport, not travel
+            vx = vy = 0.0
         svx, svy = getattr(self, "_art_vel", (0.0, 0.0))
         svx += (vx - svx) * 0.35
         svy += (vy - svy) * 0.35
@@ -8126,16 +8130,22 @@ class CatWindow(QWidget):
             t_end, _dx = self._art_vert
             if now - t_end > 0.12:              # vertical travel just ended
                 self._art_vert = None
-                if not travelling or math.hypot(svx, svy) < 40:
-                    self._art_land = now
             else:
                 vert = True                     # ride out tiny wobbles
                 gdx = _dx
         if vert:
-            return "jump_2", gdx < 0
-        land = getattr(self, "_art_land", 0.0)
-        if now - land < 0.42 and not moving and self.state != DRAG:
-            return ("jump_3" if now - land < 0.18 else "jump_4"), False
+            # walking up = seen from behind, walking down = facing us;
+            # the legs follow the distance travelled so the paws never slide
+            up = svy < 0 if abs(svy) > 1 else getattr(self, "_art_up", True)
+            self._art_up = up
+            cyc = self._WALKU if up else self._WALKD
+            if not CAT_ART.has(cyc[0]):
+                return "jump_2", gdx < 0
+            sit_px = CAT_ART.sit_h * self._art_k() * self.grow
+            stride = max(8.0, 0.6 * sit_px)
+            i = int(getattr(self, "_move_dist", 0.0)
+                    / (stride / len(cyc))) % len(cyc)
+            return cyc[i], (gdx < 0) if up else False
         if moving or self.state == CHASE:
             fast = (self.state == CHASE
                     or getattr(self, "glide_speed", 1100) > 600)
