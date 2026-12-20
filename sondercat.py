@@ -6787,6 +6787,13 @@ class CatWindow(QWidget):
         more = QAction("more coming…", menu)
         more.setEnabled(False)
         thm.addAction(more)
+        if self._new_art():
+            # themes are recolours of the classic cat: not drawn for the new
+            # style yet
+            cats.removeAction(thm.menuAction())
+            tsoon = QAction("Themes (Lilly, JJ, Mimi): coming soon ✨", menu)
+            tsoon.setEnabled(False)
+            cats.addAction(tsoon)
 
 
         remm = menu.addMenu("Focus 🎯")
