@@ -7086,6 +7086,50 @@ class CatWindow(QWidget):
     def _on_floor(self, y=None, pt=None):
         return abs((self.y() if y is None else y) - self._floor_y(pt)) <= 6
 
+    def _drop_on_window(self):
+        """Let go of the cat above a window: it lands on that window's top
+        edge and sits there (moves with the window, falls off if it closes).
+        With gravity it falls onto the nearest window below its feet; without
+        gravity it only snaps on when dropped right at the edge."""
+        if (self.mgr.cfg["global"].get("guard_mode", False)
+                or self.glide_target is not None):
+            return False
+        try:
+            cx = self.x() + self.width() // 2
+            feet = self.y() + self._feet_offset() + getattr(self, "_aura_pad", 0)
+            reach = 10 ** 6 if self._gravity() else 70
+            dpr = self._dpr()
+            best = None
+            for hwnd, (l, t, r, b), _xs in self._perch_targets():
+                if not (l + 10 <= cx <= r - 10):
+                    continue
+                if not (feet - 40 <= t <= feet + reach):
+                    continue
+                if not self._showing_at(hwnd, cx * dpr, t * dpr + 8 * max(1, dpr)):
+                    continue                     # that bit of the top is covered
+                if best is None or t < best[1][1]:
+                    best = (hwnd, (l, t, r, b))
+            if best is None:
+                return False
+            hwnd, (l, t, r, b) = best
+            x = max(l, min(self.x(), r - self.width()))
+            y = t - self._feet_offset()
+            if self.perch_hwnd is not None:
+                self._end_perch(go_home=False)
+            # when it gets bored up there it heads for the floor below
+            self.perch_home = QPoint(x, self._floor_y(QPoint(x, y)))
+            self.perch_pending = hwnd
+            self.perch_offx = x - l
+            self._glide_to(QPoint(x, y), speed=120)
+            self._jet = False
+            if y - self.y() > 6:                 # a real drop: fall onto it
+                self._grav_fall = True
+                self._falling = True
+                self._parachute = False
+            return True
+        except Exception:
+            return False
+
     def _settle_by_gravity(self):
         """Gravity: a cat left hanging in mid-air (dropped, or found there
         at start-up) falls to the floor. Window perches, the guard post and
@@ -7312,7 +7356,8 @@ class CatWindow(QWidget):
                         ["back to my post. 😾", "I have a JOB to do.",
                          "nice try. resuming patrol."]), 2.2)
                     self._glide_to(post, speed=600)
-            self._settle_by_gravity()                 # let go mid-air: falls
+            if not self._drop_on_window():
+                self._settle_by_gravity()             # let go mid-air: falls
             self.mgr.save_all()
 
     def _swing_step(self, cur_x):
