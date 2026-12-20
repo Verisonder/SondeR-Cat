@@ -2988,7 +2988,12 @@ ART_FILES = ["assets/cat/cat.png", "assets/cat/cat.json"]
 ART_BOX_W, ART_BOX_H, ART_GROUND = 460, 340, 332
 ART_K = 0.085                      # screen px per art px, per Size step
 ART_SCLERA = (252, 243, 222)       # shows where the iris slides away
-ART_EYE_MAX = (3.5, 2.5)           # how far the eyes may shift (art px)
+ART_EYE_MAX = (7.0, 5.0)           # how far a pupil may move (art px, sitting scale)
+# poses whose eyes are the round front-facing kind: they get the eye-white +
+# moving-pupil kit; every other pose keeps its eyes exactly as drawn
+ART_KIT_POSES = {"sit_a", "sit_b", "type_a", "type_b", "headphones", "dealer",
+                 "guard", "blaster", "scroll_1", "scroll_2", "scroll_3",
+                 "stretch_mid"}
 
 
 class CatArt:
@@ -3061,27 +3066,48 @@ class CatArt:
             tp.fillRect(img.rect(), QColor(255, 40, 20, 110))
             tp.end()
         eyes = []
-        for e in f.get("eyes", []):
-            # each eye is a separate patch (the eye exactly as drawn) plus a
-            # 'fill' patch (fur painted in behind it): draw the fill where
-            # the eye was, then the eye a few px toward the cursor
-            ew, eh = e["w"], e["h"]
-            ex = (f["w"] - e["x"] - ew) if flip else e["x"]
-            eye = self.sheet.copy(e["eye"][0], e["eye"][1], ew, eh)
-            fill = self.sheet.copy(e["fill"][0], e["fill"][1], ew, eh)
-            if flip:
-                eye, fill = eye.mirrored(True, False), fill.mirrored(True, False)
-            x0, y0 = ex * k, e["y"] * k
-            sw, sh = max(1, round(ew * k)), max(1, round(eh * k))
-            eye = eye.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            fill = fill.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            if hot:
-                for im_ in (eye, fill):
-                    tp = QPainter(im_)
-                    tp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
-                    tp.fillRect(im_.rect(), QColor(255, 40, 20, 110))
-                    tp.end()
-            eyes.append((x0, y0, eye, fill))
+        kit = self.meta.get("eyekit")
+        if kit and name in ART_KIT_POSES and len(f.get("eyes", [])) == 2:
+            # empty eye-white (with its outline) over the fur, and a round
+            # pupil that moves inside the white
+            for side, e in zip(("l", "r"), sorted(f["eyes"], key=lambda e: e["x"])):
+                K = kit[side]
+                if flip:
+                    K = kit["r" if side == "l" else "l"]
+                sc_ = e["w"] / float(K["ref_w"])       # this pose's eye size
+                ew, eh = e["w"], e["h"]
+                ex = (f["w"] - e["x"] - ew) if flip else e["x"]
+                fill = self.sheet.copy(e["fill"][0], e["fill"][1], ew, eh)
+                white = self.sheet.copy(K["white"][0], K["white"][1], K["w"], K["h"])
+                inner = self.sheet.copy(K["inner"][0], K["inner"][1], K["w"], K["h"])
+                pupil = self.sheet.copy(K["pupil"][0], K["pupil"][1], K["pw"], K["ph"])
+                if flip:
+                    fill = fill.mirrored(True, False)
+                kk = k * sc_
+                def _s(im, w, h, fast=False):
+                    return im.scaled(max(1, round(w)), max(1, round(h)),
+                                     Qt.IgnoreAspectRatio,
+                                     Qt.FastTransformation if fast
+                                     else Qt.SmoothTransformation)
+                fill = _s(fill, ew * k, eh * k)
+                white = _s(white, K["w"] * kk, K["h"] * kk)
+                inner = _s(inner, K["w"] * kk, K["h"] * kk, fast=True)
+                pupil = _s(pupil, K["pw"] * kk, K["ph"] * kk)
+                ccx = ex + ew / 2.0                  # eye centre (art px)
+                ccy = e["y"] + eh / 2.0
+                wx = (ccx - K["cx"] * sc_) * k
+                wy = (ccy - K["cy"] * sc_) * k
+                rx = K["icx"] * kk - pupil.width() / 2.0
+                ry = K["icy"] * kk - pupil.height() / 2.0
+                mx, my = ART_EYE_MAX[0] * kk, ART_EYE_MAX[1] * kk
+                if hot:
+                    for im_ in (fill, white, pupil):
+                        tp = QPainter(im_)
+                        tp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+                        tp.fillRect(im_.rect(), QColor(255, 40, 20, 110))
+                        tp.end()
+                eyes.append((ex * k, e["y"] * k, fill, wx, wy, white, inner,
+                             pupil, rx, ry, mx, my))
         hit = (img, eyes)
         self._scaled[key] = hit
         return hit
@@ -3105,7 +3131,7 @@ def validate_art(meta, sheet_w=None, sheet_h=None):
                                         or f["y"] + f["h"] > sheet_h):
                 return False, f"cat.json: {n} is outside the sheet"
             for e in f.get("eyes", []):
-                for k in ("x", "y", "w", "h", "eye", "fill"):
+                for k in ("x", "y", "w", "h", "fill"):
                     if k not in e:
                         return False, f"cat.json: bad eye in {n}"
         return True, "ok"
@@ -8202,27 +8228,26 @@ class CatWindow(QWidget):
             return "sit_a", face
         return ("sit_b" if int(now / 0.36) % 11 == 0 else "sit_a"), face
 
-    def _art_gaze(self, now, k):
-        """Where the irises slide, in pixels of the k-scaled pose (eased)."""
-        mx, my = ART_EYE_MAX[0] * k, ART_EYE_MAX[1] * k
+    def _art_gaze(self, now):
+        """Where the pupils look, -1..1 on each axis (eased)."""
         power = (self.index == 0
                  and (self.mgr.ai_busy or self.mgr.guide_active
                       or (self.mgr._ask_box is not None
                           and self.mgr._ask_box.isVisible())))
         if self.state == THINK and not power:
-            tx, ty = -mx * 0.7, -my
+            tx, ty = -0.6, -1.0
         elif self.state == SCROLLPLAY:
-            tx, ty = -mx, my                       # down at the roll
+            tx, ty = -1.0, 0.9                     # down at the roll
         elif self.mgr.cfg["global"].get("guard_mode", False):
             left = self._guard_side() == 1
-            tx = (-1 if left else 1) * mx * 0.8 + math.sin(now * 1.7) * mx * 0.3
-            ty = my * 0.3
+            tx = (-0.8 if left else 0.8) + math.sin(now * 1.7) * 0.3
+            ty = 0.3
         else:
             cur = QCursor.pos()
             c = self.mapToGlobal(self.cat_rect().center())
             ang = math.atan2(cur.y() - c.y(), cur.x() - c.x())
             f = min(1.0, self._dist_to_cursor(cur) / 260.0)
-            tx, ty = math.cos(ang) * f * mx, math.sin(ang) * f * my
+            tx, ty = math.cos(ang) * f, math.sin(ang) * f
         gx, gy = getattr(self, "_art_gaze_xy", (0.0, 0.0))
         gx += (tx - gx) * 0.22
         gy += (ty - gy) * 0.22
@@ -8257,21 +8282,34 @@ class CatWindow(QWidget):
         hot = self.state == OVERHEAT
         img, eyes = CAT_ART.scaled(name, k, flip, hot)
         if eyes:
-            gx, gy, power = self._art_gaze(now, k)
-            gx, gy = round(gx), round(gy)            # whole pixels: stays crisp
+            nx, ny, power = self._art_gaze(now)
             img = img.copy()
             ip = QPainter(img)
-            for (x0, y0, eye, fill) in eyes:
-                ip.drawImage(QPointF(round(x0), round(y0)), fill)
+            for (fx, fy, fill, wx, wy, white, inner, pupil,
+                 rx, ry, mx, my) in eyes:
+                ip.drawImage(QPointF(round(fx), round(fy)), fill)   # fur
+                pup = pupil
                 if power:                           # all-seeing blue glow
-                    eye = eye.copy()
-                    gp = QPainter(eye)
+                    pup = pupil.copy()
+                    gp = QPainter(pup)
                     gp.setCompositionMode(QPainter.CompositionMode_SourceAtop)
                     glow = QColor("#3ec8ff")
-                    glow.setAlphaF(max(0.0, min(1.0, 0.35 + 0.2 * math.sin(now * 6.0))))
-                    gp.fillRect(eye.rect(), glow)
+                    glow.setAlphaF(max(0.0, min(1.0, 0.45 + 0.2 * math.sin(now * 6.0))))
+                    gp.fillRect(pup.rect(), glow)
                     gp.end()
-                ip.drawImage(QPointF(round(x0) + gx, round(y0) + gy), eye)
+                # pupil, clipped to the eye-white, then the white on top of fur
+                lay = QImage(inner.size(), QImage.Format_ARGB32_Premultiplied)
+                lay.fill(Qt.transparent)
+                lp = QPainter(lay)
+                lp.drawImage(0, 0, inner)
+                lp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                lp.drawImage(QPointF(round(rx + nx * mx), round(ry + ny * my)), pup)
+                lp.end()
+                eye = white.copy()
+                ep = QPainter(eye)
+                ep.drawImage(0, 0, lay)
+                ep.end()
+                ip.drawImage(QPointF(round(wx), round(wy)), eye)
             ip.end()
         f = CAT_ART.frames[name]
         px, py = CAT_ART.place(name, flip)
