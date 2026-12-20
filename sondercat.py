@@ -7383,7 +7383,7 @@ class CatWindow(QWidget):
                 t = time.time()
                 self.state = IDLE
                 self.sleep_at = t + self.gcfg["sleep_seconds"]
-                self.startle_until = t + 1.1
+                self.startle_until = t + 0.9
                 self._startle_t0 = t
                 self.startle_cooldown = t + 2
                 if not self._new_art():            # classic keeps its jolt
