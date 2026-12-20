@@ -7276,6 +7276,7 @@ class CatWindow(QWidget):
                 self._hide_wig_cd = now + 4.0
                 self._peek_x = cur.x()          # hide where the wiggle was
                 self.manual_peek = True
+                self._log_event("hide: up-down wiggle at the bottom edge")
 
         if dist_moved > 2 or inputs.typing(1.2):
             # a corner nap is a DEEP sleep — only a touch (click/pet) wakes it,
@@ -7406,6 +7407,7 @@ class CatWindow(QWidget):
                 self._unpeek(cancel=False)
             if self.state != SLEEP:
                 self.yawn_until = now + 0.9
+                self._log_event("sleep: Deep sleep is on")
             self.state = SLEEP
             if now > self.next_zzz and len(self.zzz) < 3:
                 self.next_zzz = now + 1.4
@@ -7574,6 +7576,11 @@ class CatWindow(QWidget):
             self.say("!", 1)
         elif want_peek:
             if not self.peeking:
+                self._log_event("hide: " + ", ".join(
+                    w for w, on in (("wiggle/manual", self.manual_peek),
+                                    ("fullscreen app", mgr.fullscreen_active),
+                                    ("hide mode", self.gcfg.get("hide_mode", False)))
+                    if on))
                 self._peek()
             self.state = PEEK
             if (mgr.fullscreen_active and not self.manual_peek
@@ -7600,6 +7607,9 @@ class CatWindow(QWidget):
                 and not self.mgr.cfg["global"].get("guard_mode", False):
             if self.state != SLEEP:
                 self.yawn_until = now + 0.9
+                self._log_event("sleep: no activity for "
+                                f"{self.gcfg['sleep_seconds']} s"
+                                + (" (corner nap)" if getattr(self, "_corner_naps", False) else ""))
             self.state = SLEEP
             if now > self.next_zzz and len(self.zzz) < 3:
                 self.next_zzz = now + 1.4
@@ -7721,6 +7731,21 @@ class CatWindow(QWidget):
         self.update()
 
     # ------------------------------------------------------------- peeking --
+    def _log_event(self, text):
+        """Why the cat hid / fell asleep: last 40 events in events.log."""
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "events.log")
+            lines = []
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    lines = fh.read().splitlines()[-39:]
+            lines.append(time.strftime("%H:%M:%S ") + text)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
     def _gravity(self):
         return bool(self.gcfg.get("gravity", True))
 
@@ -8644,6 +8669,7 @@ class CatWindow(QWidget):
             if random.random() < nap_chance:
                 # nap: commits to sleeping until physically disturbed
                 self.perch_asleep = True
+                self._log_event("sleep: napping on a window top")
                 self.yawn_until = now + 0.9
                 if random.random() < 0.7:
                     self.say(random.choice(["perfect nap spot 💤",
