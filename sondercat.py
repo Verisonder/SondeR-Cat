@@ -4818,8 +4818,11 @@ class Manager(QObject):
                                            "nope. closing that.",
                                            "blocked! 😾"]), 2.0)
                 return
+            cat.next_perch_try = max(cat.next_perch_try, now + 20)  # on a job
             if cat.glide_target is None and job.get("walk_to") is not None:
                 wt_ = job.pop("walk_to")                   # stroll to the X
+                if cat.perch_hwnd is not None or cat.perch_pending is not None:
+                    cat._end_perch(go_home=False)
                 if abs(wt_.x() - cat.x()) > 8:
                     cat._glide_to(wt_, speed=110)
                     cat._jet = False                       # walking, not flying
@@ -8928,6 +8931,8 @@ class CatWindow(QWidget):
                 return
         else:
             self._cover_miss = 0
+        if self.glide_target is not None and not self.dragging:
+            return                     # walking/flying off: don't pin it here
         x = max(l + 6, min(l + self.perch_offx, r - self.width() - 6))
         y = t - self._feet_offset()
         if (x, y) != (self.x(), self.y()):
