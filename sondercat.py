@@ -183,12 +183,12 @@ WIGGLE_SENS = {"high": (3, 12), "medium": (4, 20), "low": (6, 30)}
 CAT_DEFAULTS = {"palette": "orange tabby", "pattern": "tabby",
                 "custom_body": None, "scale": 6, "pos": None}
 GLOBAL_DEFAULTS = {"stretch_minutes": 50, "sleep_seconds": 180,
-                   "auto_peek": True, "chase_enabled": True,
+                   "auto_peek": False, "chase_enabled": True,
                    "name": "", "pinned": "", "reminders": [], "laser_only": True, "wiggle_hide": True,
                    "wiggle_sens": "medium",
                    "force_sleep": False, "watch_sprites": False,
                    "window_perch": True, "perch_freq": "instant",
-                   "perch_nap_chance": 0.3,
+                   "perch_nap_chance": 0.0,
                    "corner_stand": False, "corner_freq": "sometimes",
                    "auto_update": True,
                    "dance_music": True, "dance_on_sound": False,
@@ -232,6 +232,13 @@ def load_config():
                     cfg["cats"][0][k] = raw[k]
     except Exception:
         pass
+    # one-time: the cat stays awake on windows and no longer hides for
+    # full-screen apps (both can still be switched back on in Settings)
+    g = cfg["global"]
+    if not g.get("_mig_awake_v1"):
+        g["_mig_awake_v1"] = True
+        g["perch_nap_chance"] = 0.0
+        g["auto_peek"] = False
     return cfg
 
 
@@ -6652,7 +6659,21 @@ class CatWindow(QWidget):
         thm.addAction(more)
 
 
-        remm = menu.addMenu("Reminders ⏰")
+        remm = menu.addMenu("Focus 🎯")
+        acl = QAction("Close apps & tabs on my block list 🚫", menu)
+        acl.setCheckable(True)
+        acl.setChecked(self.gcfg.get("autoclose", False))
+        acl.triggered.connect(mgr.toggle_autoclose)
+        remm.addAction(acl)
+        acle = QAction("Edit the block list…", menu)
+        acle.triggered.connect(mgr.edit_autoclose_list)
+        remm.addAction(acle)
+        nsh = QAction("No YouTube Shorts 📵", menu)
+        nsh.setCheckable(True)
+        nsh.setChecked(self.gcfg.get("no_shorts", True))
+        nsh.triggered.connect(mgr.toggle_no_shorts)
+        remm.addAction(nsh)
+        remm.addSeparator()
         pomo = remm.addMenu("Pomodoro")
         for label, mins, kind in (("Focus 25 min", 25, "focus"),
                                   ("Focus 50 min", 50, "focus"),
@@ -6705,19 +6726,6 @@ class CatWindow(QWidget):
 
         beh = menu.addMenu("Behavior")
         # --- checkable toggles first ---
-        acl = QAction("Close apps & tabs on my block list 🚫", menu)
-        acl.setCheckable(True)
-        acl.setChecked(self.gcfg.get("autoclose", False))
-        acl.triggered.connect(mgr.toggle_autoclose)
-        beh.addAction(acl)
-        acle = QAction("Edit the block list…", menu)
-        acle.triggered.connect(mgr.edit_autoclose_list)
-        beh.addAction(acle)
-        nsh = QAction("No YouTube Shorts 📵", menu)
-        nsh.setCheckable(True)
-        nsh.setChecked(self.gcfg.get("no_shorts", True))
-        nsh.triggered.connect(mgr.toggle_no_shorts)
-        beh.addAction(nsh)
         grav = QAction("Gravity 🪐 (walks on the floor, jetpack up high)", menu)
         grav.setCheckable(True)
         grav.setChecked(self.gcfg.get("gravity", True))
@@ -6804,7 +6812,7 @@ class CatWindow(QWidget):
             perchm.addAction(a)
         perchm.addSeparator()
         napm = perchm.addMenu("While perched 👀")
-        cur_nap = self.gcfg.get("perch_nap_chance", 0.3)
+        cur_nap = self.gcfg.get("perch_nap_chance", 0.0)
         for chance, label in ((0.0, "Always watch"),
                               (0.3, "Mostly watch"),
                               (0.6, "Balanced"),
@@ -8586,7 +8594,7 @@ class CatWindow(QWidget):
             self._shake_strikes = 0
             self._cover_miss = 0
             nap_chance = self.mgr.cfg["global"].get(
-                "perch_nap_chance", 0.3)
+                "perch_nap_chance", 0.0)
             if random.random() < nap_chance:
                 # nap: commits to sleeping until physically disturbed
                 self.perch_asleep = True
