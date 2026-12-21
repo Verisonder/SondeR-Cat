@@ -4767,6 +4767,14 @@ class Manager(QObject):
                                         scr.right() - cat.width()))
                 y = hy + 30 - cat._feet_offset()
             cat.sleep_at = now + cat.gcfg["sleep_seconds"]   # wide awake
+            # forget any nap it was in the middle of (a corner nap would
+            # otherwise make it curl up again wherever the job leaves it)
+            cat._corner_naps = False
+            cat._corner_going = False
+            cat._corner_until = 0.0
+            cat.perch_asleep = False
+            if cat.state == SLEEP:
+                cat.state = IDLE
             self._ac_job = {"target": QPoint(x, y), "flying": False,
                             "hwnd": hwnd, "kind": kind, "entry": entry,
                             "t0": now, "step": "go", "title": ac.title(hwnd)}
