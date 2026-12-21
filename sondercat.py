@@ -636,6 +636,37 @@ class WinCloser:
         except Exception:
             return False
 
+    @staticmethod
+    def youtube_home_button(hwnd):
+        """Screen rect (physical px) of YouTube's own "Home" entry in the
+        left bar of this browser window, via UI Automation. None if not
+        found."""
+        ps = ("Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes;"
+              "$A=[System.Windows.Automation.AutomationElement];"
+              f"$e=$A::FromHandle([IntPtr]{int(hwnd)});"
+              "$w=$e.Current.BoundingRectangle;"
+              "$c=New-Object System.Windows.Automation.PropertyCondition("
+              "$A::NameProperty,'Home');"
+              "foreach($h in $e.FindAll("
+              "[System.Windows.Automation.TreeScope]::Descendants,$c)){"
+              "$r=$h.Current.BoundingRectangle;"
+              "if($r.Width -gt 0 -and $r.X -lt $w.X+$w.Width*0.25 -and "
+              "$r.Y -gt $w.Y+40){"
+              "'{0}|{1}|{2}|{3}' -f [int]$r.X,[int]$r.Y,[int]$r.Width,"
+              "[int]$r.Height;break}}")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                "-ExecutionPolicy", "Bypass", "-Command", ps],
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=0x08000000)
+            for line in (r.stdout or "").splitlines():
+                parts = line.strip().split("|")
+                if len(parts) == 4:
+                    return tuple(int(v) for v in parts)
+        except Exception:
+            pass
+        return None
+
     def bring_front(self, hwnd):
         u, k = self.u, self.k
         fg = u.GetForegroundWindow()
@@ -664,8 +695,12 @@ class WinCloser:
                 return False
             pt = self.wt.POINT()
             u.GetCursorPos(self.ct.byref(pt))
-            u.SetCursorPos(raw[0] + int(self.home_dx * dpr_of(raw)),
-                           raw[1] + int(self.home_dy * dpr_of(raw)))
+            hb = getattr(self, "home_rect", None)   # found by UI Automation
+            if hb:
+                u.SetCursorPos(hb[0] + hb[2] // 2, hb[1] + hb[3] // 2)
+            else:
+                u.SetCursorPos(raw[0] + int(self.home_dx * dpr_of(raw)),
+                               raw[1] + int(self.home_dy * dpr_of(raw)))
             u.mouse_event(0x0002, 0, 0, 0, 0)      # left down
             u.mouse_event(0x0004, 0, 0, 0, 0)      # left up
             u.SetCursorPos(pt.x, pt.y)             # pointer goes right back
@@ -4812,6 +4847,12 @@ class Manager(QObject):
                 return                                     # still checking
             if not job["flying"]:
                 job["flying"] = True
+                hb = job.get("home_rect")
+                if hb and job["kind"] == "home":          # the real Home button
+                    dpr = cat._dpr()
+                    hx, hy = (hb[0] + hb[2] / 2) / dpr, (hb[1] + hb[3] / 2) / dpr
+                    job["target"] = QPoint(int(hx - cat.width() / 2),
+                                           int(hy + 30 - cat._feet_offset()))
                 if job.get("tbx") is not None:           # under its button
                     scr = (cat.screen() or QGuiApplication.primaryScreen()
                            ).availableGeometry()
@@ -4857,6 +4898,7 @@ class Manager(QObject):
                 else:
                     m = ac.match([job["entry"]], job["hwnd"])  # still that one?
                 if m and job["kind"] == "home":
+                    ac.home_rect = job.get("home_rect")
                     ok = ac.close(job["hwnd"], "home_click")
                     job["fallback_at"] = now + 1.5
                 elif m:
@@ -4872,6 +4914,11 @@ class Manager(QObject):
             job["step"] = "down"
             job["t2"] = now
         elif job["step"] == "down":
+            if not job.get("chute") and now - job["t2"] > 0.3:
+                job["chute"] = True
+                if not cat._on_floor() and not cat.dragging \
+                        and cat.glide_target is None:
+                    cat._parachute_to_ground(quiet=True)   # floats back down
             fb = job.get("fallback_at")
             if fb and now > fb:
                 job["fallback_at"] = None
@@ -4892,7 +4939,8 @@ class Manager(QObject):
                     cat.peeking = False
                     cat.manual_peek = False
                     cat.state = IDLE
-                if not cat._on_floor() and not cat.dragging:
+                if not cat._on_floor() and not cat.dragging \
+                        and cat.glide_target is None:
                     cat._parachute_to_ground(quiet=True)   # floats back down
 
     def _shorts_hit(self, ac):
@@ -4952,10 +5000,16 @@ class Manager(QObject):
         import threading
 
         def look():
-            url = WinCloser.browser_url(job["hwnd"]).lower()
-            job["verify"] = "/shorts/" in url
-            self._shorts_dbg = f"verify -> {url[:90]!r}"
-        job["verify"] = None
+            hb = WinCloser.youtube_home_button(job["hwnd"])
+            job["home_rect"] = hb
+            if job.get("verify") is None:
+                url = WinCloser.browser_url(job["hwnd"]).lower()
+                job["verify"] = "/shorts/" in url
+        seen = self.__dict__.get("_shorts_seen", {}).get(
+            (job["hwnd"], job["title"]))
+        # just read as a Short a moment ago: no need to read it again
+        job["verify"] = True if (seen and seen[0] is True
+                                 and time.time() - seen[1] < 4) else None
         threading.Thread(target=look, daemon=True).start()
 
     def toggle_no_shorts(self):
@@ -7615,7 +7669,9 @@ class CatWindow(QWidget):
         # deep sleep: stays asleep no matter what, until toggled off —
         # but guard duty overrides it (a sleeping sentry is no sentry)
         if self.gcfg.get("force_sleep") \
-                and not self.mgr.cfg["global"].get("guard_mode", False):
+                and not self.mgr.cfg["global"].get("guard_mode", False) \
+                and not (getattr(self.mgr, "_ac_job", None) is not None
+                         and self.index == 0):
             if now < self.startle_until + 0.6 and not self.dragging:
                 # poked awake: stay jolted a moment, then doze straight off
                 self.wobble *= 0.92
