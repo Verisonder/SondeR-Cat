@@ -425,6 +425,8 @@ class WinCloser:
             getattr(u, f).argtypes = [wt.HWND]
             getattr(u, f).restype = wt.BOOL
         u.GetForegroundWindow.restype = wt.HWND
+        u.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        u.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
         u.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
         u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
         u.GetWindowThreadProcessId.restype = wt.DWORD
@@ -498,6 +500,37 @@ class WinCloser:
             return True
         u.EnumWindows(self.PROC(cb), 0)
         return found[0] if found else None
+
+    def any_app_open(self):
+        """Is any real app window showing (not minimized, not the desktop,
+        taskbar or one of the cat's own windows)?"""
+        found = []
+        u = self.u
+
+        def cb(hwnd, _l):
+            try:
+                if (not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd)
+                        or not self.title(hwnd)
+                        or u.GetWindowLongW(hwnd, -20) & 0x00000080):
+                    return True
+                cls = self.ct.create_unicode_buffer(64)
+                u.GetClassNameW(hwnd, cls, 64)
+                if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd",
+                                 "Shell_SecondaryTrayWnd"):
+                    return True
+                exe, _p = self.exe(hwnd)
+                if exe is None or exe in ("textinputhost.exe",
+                                          "applicationframehost.exe"):
+                    return True                    # ours / invisible hosts
+                r = self.rect_raw(hwnd)
+                if r and (r[2] - r[0]) > 300 and (r[3] - r[1]) > 200:
+                    found.append(hwnd)
+                    return False
+            except Exception:
+                pass
+            return True
+        u.EnumWindows(self.PROC(cb), 0)
+        return bool(found)
 
     def open_things(self):
         """What's open right now, for the block-list picker:
@@ -4943,6 +4976,23 @@ class Manager(QObject):
                         and cat.glide_target is None:
                     cat._parachute_to_ground(quiet=True)   # floats back down
 
+    def apps_open(self):
+        """True while any app window is open on screen (checked every few
+        seconds). The cat only naps when you've nothing open."""
+        if platform.system() != "Windows":
+            return False
+        now = time.time()
+        if now - getattr(self, "_apps_t", 0) < 4:
+            return self._apps_open
+        self._apps_t = now
+        try:
+            if getattr(self, "_ac", None) is None:
+                self._ac = WinCloser()
+            self._apps_open = self._ac.any_app_open()
+        except Exception:
+            self._apps_open = False
+        return self._apps_open
+
     def _shorts_hit(self, ac):
         """A browser window whose open tab is a YouTube Short. The window
         title doesn't say, so the page address is read in the background
@@ -7878,7 +7928,8 @@ class CatWindow(QWidget):
                     "y": r.top() + 4, "vy": 0.9, "life": 2.2,
                     "seed": random.random() * 6})
         elif now > self.sleep_at \
-                and not self.mgr.cfg["global"].get("guard_mode", False):
+                and not self.mgr.cfg["global"].get("guard_mode", False) \
+                and (self.state == SLEEP or not mgr.apps_open()):
             if self.state != SLEEP:
                 self.yawn_until = now + 0.9
                 self._log_event("sleep: no activity for "
@@ -7970,7 +8021,8 @@ class CatWindow(QWidget):
                 self.sleep_at = now + self.gcfg["sleep_seconds"]
             elif getattr(self, "_corner_naps", False) \
                     and self.state != SLEEP \
-                    and self.perch_hwnd is None:
+                    and self.perch_hwnd is None \
+                    and not mgr.apps_open():
                 # done standing → curl up and sleep right here in the corner
                 # (stays asleep until you touch/pet it to wake it)
                 self.state = SLEEP
