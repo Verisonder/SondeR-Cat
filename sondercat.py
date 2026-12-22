@@ -9732,6 +9732,10 @@ class CatWindow(QWidget):
         img, eyes = CAT_ART.scaled(name, k, flip, hot)
         if eyes:
             nx, ny, power = self._art_gaze(now)
+            # one whole-pixel step shared by both eyes: rounding each pupil
+            # on its own let one move a moment before the other
+            sx = round(nx * sum(e[10] for e in eyes) / len(eyes))
+            sy = round(ny * sum(e[11] for e in eyes) / len(eyes))
             img = img.copy()
             ip = QPainter(img)
             for (fx, fy, fill, wx, wy, white, inner, pupil,
@@ -9752,7 +9756,7 @@ class CatWindow(QWidget):
                 lp = QPainter(lay)
                 lp.drawImage(0, 0, inner)
                 lp.setCompositionMode(QPainter.CompositionMode_SourceIn)
-                lp.drawImage(QPointF(round(rx + nx * mx), round(ry + ny * my)), pup)
+                lp.drawImage(QPointF(round(rx) + sx, round(ry) + sy), pup)
                 lp.end()
                 eye = white.copy()
                 ep = QPainter(eye)
