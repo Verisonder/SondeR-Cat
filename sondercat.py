@@ -6414,6 +6414,12 @@ class SettingsWindow(QWidget):
         QComboBox { background: #2a2a33; color: #f2f2f6; border: 1px solid #3a3a46;
                     border-radius: 8px; padding: 5px 10px; }
         QFrame#box { background: #1c1c22; border-radius: 10px; }
+        QSlider { min-height: 22px; }
+        QSlider::groove:horizontal { height: 6px; border-radius: 3px;
+                                     background: #34343f; }
+        QSlider::sub-page:horizontal { border-radius: 3px; background: #f0a048; }
+        QSlider::handle:horizontal { width: 16px; height: 16px; margin: -5px 0;
+                                     border-radius: 8px; background: #f2f2f6; }
     """
 
     def __init__(self, mgr):
@@ -6520,9 +6526,14 @@ class SettingsWindow(QWidget):
             if a.isSeparator():
                 out.append({"sep": True})
                 continue
+            if a.property("sc_slider") == "volume":
+                out.append({"sep": False, "slider": "volume", "text": "",
+                            "path": [], "checkable": False, "checked": False,
+                            "enabled": True, "kids": None})
+                continue
             text = self._clean(a.text())
             if not text and a.menu() is None:
-                continue                         # embedded widgets (sliders)
+                continue                         # other embedded widgets
             item = {"sep": False, "text": text, "path": path + [a.text()],
                     "checkable": a.isCheckable(), "checked": a.isChecked(),
                     "enabled": a.isEnabled(), "kids": None}
@@ -6640,6 +6651,36 @@ class SettingsWindow(QWidget):
             menu.deleteLater()
         QTimer.singleShot(200, self.rebuild)        # show the new state
 
+    def _add_volume(self, lay):
+        """Sound volume row: label, slider, percentage (0 = muted)."""
+        from PySide6.QtWidgets import QHBoxLayout, QSlider
+
+        class _Slider(QSlider):
+            def wheelEvent(self, e):
+                e.ignore()              # scrolling the page must not change it
+
+        def shown(v):
+            return f"{v}%" if v else "muted"
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 6, 0, 6)
+        row.setSpacing(10)
+        row.addWidget(self._QLabel("Sound volume 🔈"))
+        sl = _Slider(Qt.Horizontal)
+        sl.setRange(0, 100)
+        sl.setValue(round(self.mgr.cfg["global"].get("sound_volume", 1.0) * 100))
+        num = self._QLabel(shown(sl.value()))
+        num.setObjectName("sub")
+        num.setFixedWidth(48)
+
+        def changed(v):
+            num.setText(shown(v))
+            self.mgr.set_sound_volume(v / 100.0)
+        sl.valueChanged.connect(changed)
+        row.addWidget(sl, 1)
+        row.addWidget(num)
+        lay.addLayout(row)
+
     def _add_items(self, lay, items):
         from PySide6.QtWidgets import QCheckBox, QRadioButton, QPushButton
         checkable = [i for i in items if not i["sep"] and i["checkable"]
@@ -6650,6 +6691,9 @@ class SettingsWindow(QWidget):
         for it in items:
             if it["sep"]:
                 lay.addSpacing(6)
+                continue
+            if it.get("slider"):
+                self._add_volume(lay)
                 continue
             text = it["text"]
             if it["kids"] is not None:
@@ -7169,6 +7213,7 @@ class CatWindow(QWidget):
         vlay.addWidget(vsl, 1)          # stretch factor 1 → fills the row
         vol_act = QWidgetAction(menu)
         vol_act.setDefaultWidget(vol_wrap)
+        vol_act.setProperty("sc_slider", "volume")   # Settings draws its own
         beh.addAction(vol_act)
         auto = QAction("Auto-hide during fullscreen video", menu)
         auto.setCheckable(True)
